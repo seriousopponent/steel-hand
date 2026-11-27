@@ -136,6 +136,11 @@ _AUTO_RETRY_S = 60.0       # after a failed automatic calibration, refuse this l
 _LAYOUT_TTL_S = 2.0        # monitor layout re-read at most this often without a change signal
 _LAYOUT_SINGLE_TTL_S = 30.0   # ... on one monitor while a cheap change signal (DRM / wl_output) is watched
 _LAYOUT_BUDGET_S = 2.5     # a pointer action waits at most this long for the monitor query
+# ... except for the first read of a process (nothing to fall back on): env.monitors()'s worst
+# case is ~27 s (registry probe 2 s + xdg-output 7 s + each applicable tool's 5 s timeout + D-Bus 3 s), normally
+# well under 1 s; this plus an automatic calibration (calibrate.AUTO_TIMEOUT_S, 40 s) fits the
+# server's ~100 s call budget.
+_LAYOUT_FIRST_BUDGET_S = 30.0
 MAX_PASTE_FALLBACKS = 20   # clipboard-paste fallbacks per type_text call (each costs ~1 s)
 
 _MOD_KEYS = {"shift": _km.KEY["leftshift"], "ctrl": _km.KEY["leftctrl"],
@@ -1243,7 +1248,8 @@ class InputController:
     def _resolver(self, calibrate):
         if self._cal_resolver is None:
             self._cal_resolver = calibrate.Resolver(ttl=_LAYOUT_TTL_S, single_ttl=_LAYOUT_SINGLE_TTL_S,
-                                                    budget=_LAYOUT_BUDGET_S, signal_fn=self._layout_signal)
+                                                    budget=_LAYOUT_BUDGET_S, first_budget=_LAYOUT_FIRST_BUDGET_S,
+                                                    signal_fn=self._layout_signal)
         return self._cal_resolver
 
     def _layout_signal(self):
@@ -1256,11 +1262,23 @@ class InputController:
         return None if drm is None and outs is None else (drm, outs)
 
     def _monitor_hints(self) -> dict:
-        """Monitor counts known without the layout query: {source: count} (count >= 1 only)."""
+        """Monitor counts known without the layout query: {source: count} (count >= 1 only).
+
+        The session's own count (the compositor's wl_output globals, or X RandR/Xinerama) wins; the
+        kernel's DRM connectors are consulted only when that is unavailable, since they describe the
+        machine, not the session (a nested compositor on a two-monitor host has one output)."""
         from . import env
-        hints = {"the last layout that could be read": self._last_layout_n,
-                 "the compositor's wl_output list": self._locator_outputs() or 0,
-                 "the kernel's active display connectors": env.drm_active_count(env.drm_connectors())}
+        hints = {"the last layout that could be read": self._last_layout_n}
+        own = self._locator_outputs() or None
+        if own is not None:
+            hints["the compositor's wl_output list"] = own
+        else:
+            own = env.session_output_count()
+            if own is not None:
+                hints["the session's own output list" if env.session_type() == "wayland"
+                      else "the X server's monitor list"] = own
+        if own is None:
+            hints["the kernel's active display connectors"] = env.drm_active_count(env.drm_connectors())
         return {k: v for k, v in hints.items() if v}
 
     def _layout_unknown(self, why: str):

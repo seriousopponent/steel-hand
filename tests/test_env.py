@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import sys
 import unittest
 from unittest import mock
@@ -164,6 +165,7 @@ class WlrootsGeometry(unittest.TestCase):
 
     def test_wlroots_prefers_xdg_output(self):
         with clean_env(XDG_SESSION_TYPE="wayland", XDG_CURRENT_DESKTOP="sway"), \
+                mock.patch.object(env, "wayland_globals", return_value=None), \
                 mock.patch("steelhand._wl.output_layout", return_value=[self.out("WL-1", 1218, 662, 0, 0, 812, 441)]), \
                 mock.patch.object(env, "_mons_wlr", return_value=[{"width": 1218, "height": 662}]):
             m = env.monitors()
@@ -335,8 +337,61 @@ class MonitorParsing(unittest.TestCase):
         m = env._gnome_parse(monitors, logical)
         self.assertEqual((m[0]["name"], m[0]["width"], m[0]["height"], m[0]["primary"]), ("eDP-1", 1920, 1080, True))
 
+    def test_tools_whose_protocol_the_compositor_lacks_are_skipped(self):
+        # nested KWin / Weston on a COSMIC host: cosmic-randr is installed but waits for
+        # zwlr_output_manager_v1 until killed (measured 5.03 s, its whole timeout, per read)
+        ran = []
+        gdk = [env._mon("WL-0", 0, 0, 1024, 640, 1, True, "gdk")]
+
+        def run(argv, timeout=5.0):
+            ran.append(argv[0])
+            return None
+        kwin = ["wl_compositor", "wl_output", "zxdg_output_manager_v1", "org_kde_kwin_outputdevice"]
+        for desk, globs, want in (("KDE", kwin, ["kscreen-doctor"]),
+                                  ("weston", ["wl_compositor", "wl_output", "zxdg_output_manager_v1"], []),
+                                  ("weston", None, ["wlr-randr", "kscreen-doctor", "cosmic-randr"])):
+            ran.clear()
+            with clean_env(XDG_SESSION_TYPE="wayland", XDG_CURRENT_DESKTOP=desk), \
+                    mock.patch.object(env, "wayland_globals", return_value=globs), \
+                    mock.patch.object(env, "_run", side_effect=run), \
+                    mock.patch.object(env, "which", side_effect=lambda n: "/bin/" + n), \
+                    mock.patch.object(env, "_mons_gnome", return_value=[]), \
+                    mock.patch.object(env, "_mons_gdk", return_value=gdk):
+                self.assertEqual(env.monitors(), gdk)
+            self.assertEqual(sorted(set(ran)), sorted(want), (desk, globs))   # None: unknown -> all tried
+
+    def test_a_tool_that_timed_out_is_not_run_again_in_another_form(self):
+        calls = []
+
+        def hang(argv, **kw):
+            calls.append(argv)
+            raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+        for fn, tool in ((env._mons_wlr, "wlr-randr"), (env._mons_kde, "kscreen-doctor")):
+            calls.clear()
+            with mock.patch.object(env, "which", return_value="/bin/" + tool), \
+                    mock.patch("subprocess.run", side_effect=hang):
+                self.assertEqual(fn(), [])
+            self.assertEqual(len(calls), 1, calls)
+
+    def test_session_output_count(self):
+        with clean_env(XDG_SESSION_TYPE="wayland"):
+            with mock.patch.object(env, "wayland_globals", return_value=["wl_seat", "wl_output", "wl_output"]):
+                self.assertEqual(env.session_output_count(), 2)
+            with mock.patch.object(env, "wayland_globals", return_value=["wl_seat"]):
+                self.assertIsNone(env.session_output_count())
+            with mock.patch.object(env, "wayland_globals", return_value=None):
+                self.assertIsNone(env.session_output_count())
+        from steelhand import _x11
+        with clean_env(XDG_SESSION_TYPE="x11", DISPLAY=":9"), \
+                mock.patch.object(_x11, "monitor_count", return_value=3):
+            self.assertEqual(env.session_output_count(), 3)
+        with clean_env(XDG_SESSION_TYPE="x11", DISPLAY=":9"), \
+                mock.patch.object(_x11, "monitor_count", side_effect=RuntimeError("x")):
+            self.assertIsNone(env.session_output_count())
+
     def test_monitors_never_raises_and_falls_through(self):
-        with clean_env(XDG_SESSION_TYPE="wayland", XDG_CURRENT_DESKTOP="GNOME"):
+        with clean_env(XDG_SESSION_TYPE="wayland", XDG_CURRENT_DESKTOP="GNOME"), \
+                mock.patch.object(env, "wayland_globals", return_value=None):
             with mock.patch.object(env, "which", return_value=None), \
                     mock.patch.object(env, "_mons_gnome", return_value=[]), \
                     mock.patch.object(env, "_mons_gdk", return_value=[]):

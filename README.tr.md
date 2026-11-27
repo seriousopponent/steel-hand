@@ -385,7 +385,10 @@ herhangi bir işaret varsa, işaretçi eylemleri kalibrasyonsuz eşlemeye düşm
 otomatik kalibrasyon bir düğme ya da tuş basılıyken asla başlamaz; kalibrasyonun hemen ardından
 koordinatsız eylemler reddedilir; yarıda başarısız olan bir sürükleme Escape ile iptal edilir (bu bir
 iletişim kutusunu da kapatabilir) ve düğme sürüklemenin başladığı yerde bırakılır. Sonradan takılan
-bir monitör bir sonraki işaretçi eyleminde fark edilir.
+bir monitör bir sonraki işaretçi eyleminde fark edilir. Bir sürecin ilk işaretçi eylemi monitör düzeni
+için 30 saniyeye kadar bekleyebilir (normalde bir saniyenin çok altında); okunamayan bir düzenin
+reddedilip reddedilmeyeceğine oturumun kendi çıkış sayısı karar verir, çekirdeğin DRM bağlayıcıları
+yalnızca yedektir.
 
 ## Güvenlik
 
@@ -456,9 +459,9 @@ denetler ve `RESULT: OK` ya da `PROBLEMS FOUND` yazar:
   `tests/test_nested_input_live.py`); X11 için de iç içe bir Xwayland sunucusunda doğrulanmıştır
   (tabloya bakın). İç içe bir bileşik tam bir masaüstü oturumu değildir: GNOME ve Plasma portalları,
   yetkili spectacle, Plasma 6, GNOME'un bildirimdeki Stop düğmesi ve bu masaüstlerinde gerçek girdi
-  donanımı çalıştırılmamıştır. İç içe gnome-shell gerçek girdi sınıfları en son, çoklu monitör işaretçi
-  değişikliklerinden önce eksiksiz geçmiştir; sonraki tek koşuda, ana masaüstü kullanılırken 5 işaretçi
-  testi başarısız olmuş ve nedeni belirlenmemiştir.
+  donanımı çalıştırılmamıştır. İç içe gerçek girdi paketinin tamamı (sway, labwc, Wayfire, KWin, gnome-shell,
+  Mutter, Weston; 374 test, iç içe oturumda ekran görüntüsü arka ucu olmadığı için 25 test daha atlanır)
+  en son güncel kodla, ana masaüstü boştayken geçmiştir; ana masaüstü kullanılırken çalıştırılamaz.
 - İstemciler: Claude Code'dan ve Claude Desktop'ın içinden uçtan uca kullanılmıştır (ekran görüntüsü,
   pencere listesi ve odak, tıklama, yazma, pano, `expect_window`, odak uyarısı, iki monitör arasında
   işaretçi hareketi). ChatGPT masaüstü uygulamasından (Codex) yalnızca tek bir çağrı denenmiştir: sunucuyu başlatıp

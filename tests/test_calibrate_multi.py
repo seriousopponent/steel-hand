@@ -455,8 +455,12 @@ class TestAutoCalibration(unittest.TestCase):
         self.env.start()
         for k in ("STEELHAND_AUTO_CALIBRATE", "STEELHAND_NO_CALIBRATION", "STEELHAND_CALIBRATE_CHILD"):
             os.environ.pop(k, None)
+        # hermetic: the host session's own output count is not consulted unless a test sets it
+        self.own = mock.patch.object(env, "session_output_count", return_value=None)
+        self.own.start()
 
     def tearDown(self):
+        self.own.stop()
         self.env.stop()
         self.tmp.cleanup()
 
@@ -700,6 +704,68 @@ class TestAutoCalibration(unittest.TestCase):
             self.assertIn("display connectors has 2 monitors", str(cm.exception))
             self.done(c)
 
+    def test_the_sessions_own_output_count_wins_over_the_kernels_connectors(self):
+        # a nested compositor with ONE output on a two-monitor host: the host's DRM connectors say 2
+        two = (("card0-eDP-1", "connected", "enabled"), ("card1-HDMI-A-1", "connected", "enabled"))
+        one = two[:1]
+        self.mons.mons = []                               # layout unreadable
+        with mock.patch.object(env, "drm_connectors", return_value=two):
+            for own_src in ("session", "locator"):
+                c, comp = self.controller()
+                c._active_provider = None
+                with mock.patch.object(env, "session_output_count", return_value=1 if own_src == "session" else None):
+                    if own_src == "locator":
+                        c._locator_outputs = lambda: 1
+                    c.move(0.5, 0.25, instant=True)       # single monitor: identity, not refused
+                self.assertEqual(c._ptr.events[-2:], [(ui.EV_ABS, ui.ABS_X, 32768), (ui.EV_ABS, ui.ABS_Y, 16384)])
+                self.done(c)
+        # the session itself has 2 outputs: refused, whatever the kernel says
+        with mock.patch.object(env, "drm_connectors", return_value=one), \
+                mock.patch.object(env, "session_output_count", return_value=2):
+            c, comp = self.controller()
+            with self.assertRaises(InputError) as cm:
+                c.move(0.5, 0.25, instant=True)
+            self.assertIn("session's own output list has 2 monitors", str(cm.exception))
+            self.assertNotIn("display connectors", str(cm.exception))
+            self.done(c)
+        # the session's count unavailable: the DRM connectors still guard a real multi-monitor machine
+        with mock.patch.object(env, "drm_connectors", return_value=two):
+            c, comp = self.controller()
+            with self.assertRaises(InputError) as cm:
+                c.move(0.5, 0.25, instant=True)
+            self.assertIn("display connectors has 2 monitors", str(cm.exception))
+            self.done(c)
+
+    def test_a_slow_first_read_never_locks_a_single_monitor_session_out(self):
+        import threading
+        hang = threading.Event()
+        self.addCleanup(hang.set)
+        two = (("card0-eDP-1", "connected", "enabled"), ("card1-HDMI-A-1", "connected", "enabled"))
+
+        n = [0]
+
+        def stuck():                                      # first read: too slow; later reads: fail
+            n[0] += 1
+            if n[0] == 1:
+                hang.wait(0.6)
+            return []
+        with mock.patch.object(env, "drm_connectors", return_value=two), \
+                mock.patch.object(env, "session_output_count", return_value=1):
+            c, comp = self.controller()
+            c._active_provider = None
+            c._cal_resolver = cal.Resolver(self.path, ttl=2.0, single_ttl=30.0, budget=0.05, first_budget=0.2,
+                                           monitors_fn=stuck, signal_fn=lambda: two)
+            t = [1000.0]
+            c._cal_resolver._clock = lambda: t[0]
+            for i in range(30):                           # every action works (identity), back-off or not
+                c.move(0.5, 0.25, instant=True)
+                t[0] += 1.0
+                if i == 2:
+                    time.sleep(0.7)                       # the slow first read has answered (failed)
+            self.assertGreaterEqual(n[0], 2)
+            self.assertEqual(c._ptr.events[-2:], [(ui.EV_ABS, ui.ABS_X, 32768), (ui.EV_ABS, ui.ABS_Y, 16384)])
+            self.done(c)
+
     def test_same_layout_from_another_monitor_tool_needs_no_recalibration(self):
         cal.save(cal.merge(None, per_output_data()), self.path)
         self.assertEqual(cal.fingerprint([dict(m, source="wlr-randr") for m in ENV_MONS]), cal.fingerprint(ENV_MONS))
@@ -780,6 +846,7 @@ class TestLayoutRecheck(unittest.TestCase):
 
     def resolver(self, signal=True, **kw):
         r = cal.Resolver(os.path.join(self.tmp.name, "c.json"), ttl=2.0, single_ttl=30.0, budget=kw.pop("budget", 1.0),
+                         first_budget=kw.pop("first_budget", None),
                          monitors_fn=kw.pop("fn", self.fn), signal_fn=(lambda: self.sig) if signal else None)
         r._clock = lambda: self.t[0]
         return r
@@ -829,6 +896,61 @@ class TestLayoutRecheck(unittest.TestCase):
         time.sleep(0.05)
         self.assertEqual(r.state()["monitors"], 2)   # its late answer is used
         self.assertEqual(self.calls, 1)
+
+    def test_the_first_read_gets_the_long_budget_once(self):
+        import threading
+        go = threading.Event()
+        self.addCleanup(go.set)
+
+        def slow():
+            self.calls += 1
+            time.sleep(0.4)                       # slower than budget, within first_budget
+            return self.mons
+        r = self.resolver(fn=slow, budget=0.05, first_budget=3.0)
+        t0 = time.monotonic()
+        st = r.state()
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertEqual((st["monitors"], st["status"]), (1, "no calibration file"))   # not "unknown"
+        # a first read that outlasts even first_budget: unknown once, then only the short budget
+        r = self.resolver(fn=lambda: (go.wait(10), self.mons)[1], budget=0.05, first_budget=0.3)
+        t0 = time.monotonic()
+        self.assertIsNone(r.state()["fingerprint"])
+        self.assertGreater(time.monotonic() - t0, 0.25)
+        go.set()
+        time.sleep(0.05)
+        self.assertEqual(r.state()["monitors"], 1)
+
+    def test_a_slow_re_read_keeps_the_last_good_layout_unless_something_was_plugged(self):
+        slow = [False]
+        hold = __import__("threading").Event()
+        self.addCleanup(hold.set)
+
+        def fn():
+            self.calls += 1
+            if slow[0]:
+                hold.wait(10)
+            return self.mons
+        self.mons = ENV_MONS                      # two monitors: short TTL
+        r = self.resolver(fn=fn, budget=0.05, first_budget=2.0)
+        fp = r.state()["fingerprint"]
+        self.assertIsNotNone(fp)
+        slow[0] = True
+        self.t[0] += 2.5                          # TTL re-read, signal unchanged, query hangs
+        t0 = time.monotonic()
+        st = r.state()
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertEqual((st["fingerprint"], st["monitors"]), (fp, 2))
+        hold.set()
+        time.sleep(0.05)
+        r.state()                                 # late answer consumed
+        hold.clear()
+        self.sig = ("card0-eDP-1", "connected", "enabled", "DP-2 connected")   # hot-plug + slow
+        self.t[0] += 0.1
+        st = r.state()
+        self.assertIsNone(st["fingerprint"])      # not the stale layout
+        self.assertIn("has not answered within 0.05 s", st["status"])
+        self.assertEqual(st["last_known_monitors"], 2)
+        hold.set()
 
     def test_a_failing_query_is_retried_with_a_growing_interval(self):
         self.mons = []

@@ -550,15 +550,22 @@ class Resolver:
     ``signal_fn()`` (optional, cheap, never raising): a hot-plug signal (e.g. DRM connector states);
     when it changes the layout is re-read at once, and while it is available a single-monitor layout is
     re-read only every ``single_ttl`` s.  ``monitors_fn`` runs in a helper thread and a lookup waits at
-    most ``budget`` s for it: a slower answer leaves the layout unknown for that lookup and is used by
-    the next one.  A failing query is retried with a growing interval (up to 20 s; a signal change at once)."""
+    most ``budget`` s for it -- ``first_budget`` s while no layout has been read yet in this process
+    (the first read must not be cut short: a slow monitor tool would otherwise make every first
+    pointer action of a process fail).  A re-read slower than that keeps the last good layout when
+    the hot-plug signal has not changed since it was read; otherwise (or with no layout read yet) the
+    layout is unknown for that lookup and the late answer is used by the next one.  A failing query
+    is retried with a growing interval (up to 20 s; a signal change at once)."""
 
     def __init__(self, path: str | None = None, ttl: float = 2.0, monitors_fn=None,
                  backend: str = "uinput", signal_fn=None, single_ttl: float | None = None,
-                 budget: float = 10.0):
+                 budget: float = 10.0, first_budget: float | None = None):
         self.path, self.ttl, self.backend = path or default_path(), ttl, backend
         self.single_ttl = ttl if single_ttl is None else single_ttl
         self.budget = budget
+        self.first_budget = budget if first_budget is None else max(budget, first_budget)
+        self._first_waited = False    # a first_budget wait has run out once (then: budget only)
+        self._good_sig = _NOSIG       # hot-plug signal when _last_mons was read
         self._monitors_fn = monitors_fn or current_monitors
         self._signal_fn = signal_fn
         self._sig = _NOSIG
@@ -613,7 +620,10 @@ class Resolver:
             t = threading.Thread(target=run, name="steelhand-monitors", daemon=True)
             self._pending = (t, box)
             t.start()
-            t.join(self.budget)
+            first = not self._last_mons and not self._first_waited
+            t.join(self.first_budget if first else self.budget)
+            if first and "r" not in box:
+                self._first_waited = True
         t, box = self._pending
         if "r" not in box:
             return None
@@ -631,10 +641,16 @@ class Resolver:
             self._store, self._mtime = (load(self.path) if mt is not None else None), mt
         if changed or self._pending is not None or self._due(now):
             mons = self._query()
+            if (mons is None and self._fp is not None and self._last_mons
+                    and self._sig is not _NOSIG and self._sig is not None
+                    and self._sig == self._good_sig and not changed):
+                # a slow re-read, nothing hot-plugged since the last good layout: keep using it
+                # (the late answer is picked up by the next lookup)
+                return self._cal
             self._mons = mons or []
             self._fp, self._fp_at = fingerprint(self._mons), self._clock()
             if self._mons:
-                self._last_mons, self._fails = list(self._mons), 0
+                self._last_mons, self._fails, self._good_sig = list(self._mons), 0, self._sig
             else:
                 self._fails += 1
             e = entry_for(self._store, self._fp, self.backend, self._mons)

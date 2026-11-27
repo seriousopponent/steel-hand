@@ -36,13 +36,13 @@ def rarray_u32(body: bytes, off: int) -> list[int]:
 
 
 class Wl:
-    def __init__(self):
+    def __init__(self, timeout: float = 5.0):
         path = env.wayland_socket()
         if not path:
             raise Unavailable("no Wayland socket (WAYLAND_DISPLAY=%r)" % os.environ.get("WAYLAND_DISPLAY"))
         self.s = socket.socket(socket.AF_UNIX)
         try:
-            self.s.settimeout(5.0)
+            self.s.settimeout(timeout)
             self.s.connect(path)
             self.s.settimeout(None)
         except OSError as e:
@@ -57,7 +57,7 @@ class Wl:
         try:
             self.reg = self.new_id()
             self.send(1, 1, struct.pack("<I", self.reg))
-            self.roundtrip(self._on_global)
+            self.roundtrip(self._on_global, timeout=timeout)
         except BaseException:
             self.close()
             raise

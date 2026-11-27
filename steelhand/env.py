@@ -20,6 +20,7 @@ import re
 import shutil
 import struct
 import subprocess
+import threading
 
 _which_cache: dict[str, str | None] = {}
 
@@ -747,13 +748,25 @@ def _recover(info: dict) -> None:
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
+_RUN = threading.local()     # .timed_out: the calling thread's last _run() hit its timeout
+
+
 def _run(argv: list[str], timeout: float = 5.0) -> str | None:
+    _RUN.timed_out = False
     try:
         p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                            timeout=timeout, text=True, errors="replace")
+    except subprocess.TimeoutExpired:
+        _RUN.timed_out = True
+        return None
     except (OSError, subprocess.SubprocessError):
         return None
     return _ANSI.sub("", p.stdout or "") if p.returncode == 0 else None
+
+
+def _timed_out() -> bool:
+    """Whether this thread's last _run() was cut by its timeout."""
+    return bool(getattr(_RUN, "timed_out", False))
 
 
 def _mon(name, x, y, w, h, scale, primary, source) -> dict:
@@ -917,6 +930,7 @@ def _mons_cosmic() -> list[dict]:
 def _mons_wlr() -> list[dict]:
     if not which("wlr-randr"):
         return []
+    _RUN.timed_out = False
     out = _run(["wlr-randr", "--json"])
     res = []
     if out:
@@ -935,7 +949,7 @@ def _mons_wlr() -> list[dict]:
                                 o.get("scale", 1.0), False, "wlr-randr"))
         except (ValueError, KeyError, TypeError):
             res = []
-    if not res:
+    if not res and not _timed_out():   # a hung wlr-randr hangs without --json too
         out = _run(["wlr-randr"])
         if out:
             cur = None
@@ -1006,6 +1020,7 @@ def _mons_kde() -> list[dict]:
     if not which("kscreen-doctor"):
         return []
     res: list[dict] = []
+    _RUN.timed_out = False
     out = _run(["kscreen-doctor", "-j"])
     if out:
         try:
@@ -1024,7 +1039,7 @@ def _mons_kde() -> list[dict]:
                                 o.get("scale", 1.0), o.get("priority") == 1, "kscreen-doctor"))
         except (ValueError, KeyError, TypeError, AttributeError):
             res = []
-    if not res:
+    if not res and not _timed_out():   # a hung kscreen-doctor hangs with -o too
         out = _run(["kscreen-doctor", "-o"])
         cur = None
         raw: list[dict] = []
@@ -1136,6 +1151,56 @@ def drm_active_count(conns) -> int:
     return sum(1 for _n, st, en in (conns or ()) if st == "connected" and en == "enabled")
 
 
+def wayland_globals(timeout: float = 1.0) -> list[str] | None:
+    """Interface names the compositor Steel Hand is connected to (WAYLAND_DISPLAY) advertises, one
+    entry per global (wl_output once per monitor); None when that cannot be read.  One short-lived
+    connection (~1 ms), bounded by ``timeout`` (connect + one roundtrip).  Never raises."""
+    if session_type() != "wayland":
+        return None
+    try:
+        from . import _wl
+        w = _wl.Wl(timeout=timeout)
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        return [iface for _n, iface, _v in w.global_list]
+    finally:
+        w.close()
+
+
+def session_output_count() -> int | None:
+    """Monitors of THIS session as its own display server reports them: wl_output globals of the
+    compositor Steel Hand is connected to (Wayland), RandR monitors / Xinerama screens (X11).  None
+    when unknown.  A nested compositor on a two-monitor host has its own count here (the kernel's
+    DRM connectors describe the host).  Never raises."""
+    try:
+        st = session_type()
+        if st == "wayland":
+            g = wayland_globals()
+            n = g.count("wl_output") if g is not None else 0
+            return n or None
+        if st == "x11":
+            from . import _x11
+            return _x11.monitor_count()
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+# Wayland protocols a monitor tool needs from the compositor; without them the tool cannot work
+# there and some just wait for them until killed (cosmic-randr in a KWin or Weston session: 5.0 s,
+# its full _run timeout, on every layout read).
+_KDE_OUTPUT = ("kde_output_device_v2", "kde_output_management_v2", "org_kde_kwin_outputdevice",
+               "org_kde_kwin_outputmanagement")
+_TOOL_NEEDS = {"_mons_cosmic": ("zwlr_output_manager_v1",), "_mons_wlr": ("zwlr_output_manager_v1",),
+               "_mons_kde": _KDE_OUTPUT, "_mons_xdg_output": ("zxdg_output_manager_v1",)}
+
+
+def _usable(fn, globs) -> bool:
+    need = _TOOL_NEEDS.get(getattr(fn, "__name__", ""))
+    return globs is None or not need or any(i in globs for i in need)
+
+
 def monitors() -> list[dict]:
     """Monitors in full-desktop-screenshot pixel space (the layout's top-left corner is (0, 0),
     also when the compositor puts an output at negative coordinates); [] when nothing can tell."""
@@ -1143,6 +1208,7 @@ def monitors() -> list[dict]:
         st = session_type()
         d = desktop()
         order: list = []
+        globs = None
         if st == "x11":
             order = [_mons_xrandr, _mons_xlib]
         elif st == "wayland":
@@ -1155,12 +1221,15 @@ def monitors() -> list[dict]:
             elif d == "wlroots":
                 order = [_mons_xdg_output]   # exact capture geometry; wlr-randr's scale is a rounded wl_fixed
             order += [_mons_wlr, _mons_kde, _mons_cosmic, _mons_gnome]
+            globs = wayland_globals()   # skip tools whose protocol this compositor lacks
         order.append(_mons_gdk)
         seen = set()
         for fn in order:
             if fn in seen:
                 continue
             seen.add(fn)
+            if not _usable(fn, globs):
+                continue
             try:
                 r = fn()
             except Exception:  # noqa: BLE001

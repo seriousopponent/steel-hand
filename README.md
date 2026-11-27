@@ -380,7 +380,9 @@ several monitors, pointer actions are refused instead of using the uncalibrated 
 automatic calibration never starts while a button or key is held; right after it ran, actions
 without a coordinate are refused; a drag that fails part-way is cancelled with Escape (which may
 also close a dialog) and the button is released at the drag start. A hot-plugged monitor is
-noticed on the next pointer action.
+noticed on the next pointer action. The first pointer action of a process may wait up to 30 s for
+the monitor layout (normally well under a second); whether an unreadable layout is refused is
+decided by the session's own output count, the kernel's DRM connectors being only a fallback.
 
 ## Safety
 
@@ -450,9 +452,9 @@ input and prints `RESULT: OK` or `PROBLEMS FOUND`:
   `tests/test_nested_input_live.py`); and, for X11, in a nested Xwayland server (see the table).
   A nested compositor is not a full desktop session: the GNOME and Plasma portals, an authorised
   spectacle, Plasma 6, GNOME's notification Stop button and real input hardware on those desktops
-  have not been run. The nested gnome-shell real-input classes last passed in full before the
-  multi-monitor pointer changes; the one later run had 5 pointer-test failures while the host
-  desktop was in use, and their cause has not been established.
+  have not been run. The whole nested real-input suite (sway, labwc, Wayfire, KWin, gnome-shell, Mutter,
+  Weston; 374 tests, 25 more skipped where a nested session has no screenshot backend) last passed
+  on the current code with the host desktop idle; it cannot run while the host is in use.
 - Clients: used end to end from Claude Code and from inside Claude Desktop (screenshot, window
   list and focus, click, typing, clipboard, `expect_window`, focus warning, a pointer move across
   two monitors). From the ChatGPT desktop app (Codex) only one call was exercised: it started the server and

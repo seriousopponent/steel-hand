@@ -421,3 +421,41 @@ class Conn:
         out[1::3] = raw[g_i::4]
         out[2::3] = raw[b_i::4]
         return w, h, bytes(out)
+
+
+def monitor_count(display: str | None = None) -> int | None:
+    """Monitors of the X screen as the server reports them: active RandR monitors (libXrandr, RandR
+    1.5), else Xinerama screens (libXinerama); None when neither answers.  Never raises."""
+    try:
+        c = Conn.open(display)
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        for lib, fn in (("Xrandr", "XRRGetMonitors"), ("Xinerama", "XineramaQueryScreens")):
+            try:
+                L = ctypes.CDLL(ctypes.util.find_library(lib) or "lib%s.so.%d" % (lib, 2 if lib == "Xrandr" else 1))
+                f = getattr(L, fn)
+            except (OSError, AttributeError):
+                continue
+            n = c_int(0)
+            f.restype = c_void_p
+            if fn == "XRRGetMonitors":
+                f.argtypes = [c_void_p, c_ulong, c_int, P(c_int)]
+                p = f(c.dpy, c.root, 1, ctypes.byref(n))
+                if p:
+                    L.XRRFreeMonitors.argtypes = [c_void_p]
+                    L.XRRFreeMonitors(p)
+            else:
+                act = getattr(L, "XineramaIsActive")
+                act.restype, act.argtypes = c_int, [c_void_p]
+                if not act(c.dpy):
+                    continue
+                f.argtypes = [c_void_p, P(c_int)]
+                p = f(c.dpy, ctypes.byref(n))
+                if p:
+                    c.L.XFree(p)
+            if n.value > 0:
+                return n.value
+        return None
+    finally:
+        c.close()
