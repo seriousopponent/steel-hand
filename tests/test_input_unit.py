@@ -628,6 +628,35 @@ class TestReviewFixes(unittest.TestCase):
         done(c)
 
 
+class TestDeviceReadyWait(unittest.TestCase):
+    def test_pick_up_wait_polls_the_kill_switch(self):
+        # review finding: the relative mouse's pick-up wait (up to ~2 s, inside a drag) ignored the kill switch
+        import time as _t
+        dev = object.__new__(ui.UInputDevice)       # no real device: only the wait logic
+        dev.event_node = None
+        n = {"polls": 0}
+
+        def poll():
+            n["polls"] += 1
+            if n["polls"] >= 3:
+                raise InputAborted()
+        t0 = _t.monotonic()
+        with self.assertRaises(InputAborted):
+            dev._wait_ready(5.0, poll)
+        self.assertLess(_t.monotonic() - t0, 0.5)
+        self.assertEqual(n["polls"], 3)
+        dev._wait_ready(0.02)                        # no poll: just the settle
+        self.assertEqual(dev.ready_method, "sleep")
+
+    def test_controller_passes_its_kill_switch_to_the_relative_mouse(self):
+        c, _clock = make(abort_check=lambda: True)
+        with mock.patch.object(ui, "create_rel_pointer", side_effect=lambda settle, poll: poll()):
+            with self.assertRaises(InputAborted):
+                c._rel_pointer()
+        self.assertIsNone(c._rel)
+        done(c)
+
+
 class TestPlatformAndHelp(unittest.TestCase):
     def test_arch_detection(self):
         self.assertIsNone(ui.arch_problem("x86_64", 8))

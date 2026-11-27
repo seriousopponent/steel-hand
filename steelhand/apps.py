@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -469,10 +470,12 @@ _WIN_ID_DOC = """Window ids, per backend:
                      compositor keeps for the toplevel's lifetime and never reuses, so the id is
                      the same in every listing and across Steel Hand restarts.
   wlroots (zwlr_foreign_toplevel, no identifier in the protocol; handles are per connection)
-                     "i<n>-" + 4 hex : list position n plus a hash of the app-id order and the
-                     window's title.  Valid only until a window opens/closes or that window's
-                     title changes; a changed set makes it stale (rejected), never silently
-                     another window.  Such entries carry "id_scope": "listing"."""
+                     "i<n>-" + 4 hex : n is a creation counter of this server process, given to a
+                     toplevel when the server's (kept-open) toplevel connection first sees it, plus a
+                     per-process hash.  A title change keeps it; a window that closes takes its id
+                     with it (an identical new window gets a new n), so an old id is rejected, never
+                     silently another window.  When that connection is re-opened (idle > 5 min, lost,
+                     another compositor) every such id goes stale.  Entries carry "id_scope": "process"."""
 
 
 def _public(title: str, app_id: str, states: dict | None) -> dict:
@@ -484,6 +487,17 @@ def _public(title: str, app_id: str, states: dict | None) -> dict:
 
 def _hash(s: str, n: int) -> str:
     return hashlib.sha256(s.encode("utf-8", "surrogatepass")).hexdigest()[:n]
+
+
+_SERIAL = itertools.count(1)              # toplevel creation counter (wlroots ids)
+_TOKEN = os.urandom(8).hex()              # per server process: ids of an earlier process never match
+_WLR = {"ww": None, "path": None, "used": 0.0}   # the kept-open wlroots toplevel connection
+_WLR_LOCK = threading.RLock()
+_WLR_IDLE_S = 300.0                       # re-opened after this long unused (ids then go stale)
+
+
+def _wlr_id(serial: int) -> str:
+    return "i%d-%s" % (serial, _hash("%s:%d" % (_TOKEN, serial), 4))
 
 
 def _positional_ids(ents: list[dict]):
@@ -531,6 +545,8 @@ class _WlWindows:
         self.cos_of: dict[int, int] = {}   # ext handle id -> cosmic handle id
         self.cos_seen: set[int] = set()
         self.lst = self.info = self.wlr = 0
+        self.seat = 0
+        self.finished = False
 
     def close(self):
         self.w.close()
@@ -588,8 +604,26 @@ class _WlWindows:
                        "ext_foreign_toplevel_list_v1 nor zwlr_foreign_toplevel_manager_v1" % (env.compositor() or "unknown"))
 
     def _new(self, h):
-        self.tl[h] = {"title": "", "app_id": "", "closed": False, "states": None, "identifier": ""}
+        self.tl[h] = {"title": "", "app_id": "", "closed": False, "states": None, "identifier": "",
+                      "serial": next(_SERIAL)}
         self.order.append(h)
+
+    def refresh(self):
+        """Kept-open connection (wlroots): apply what changed since the last look (new / closed toplevels,
+        titles, states) and forget closed handles.  Raises AppError when the connection is gone."""
+        try:
+            self.w.roundtrip(self._on_ev)
+        except (_wl.Unavailable, OSError, EOFError, struct.error) as e:
+            raise AppError("the toplevel connection was lost: %s" % e)
+        if self.finished:
+            raise AppError("the compositor stopped the toplevel list")
+        for h in [h for h in self.order if self.tl[h]["closed"]]:
+            try:
+                self.w.send(h, 7)                    # zwlr_foreign_toplevel_handle_v1.destroy
+            except OSError:
+                pass
+            del self.tl[h]
+            self.order.remove(h)
 
     def _on_ev(self, oid, op, body):
         tl = self.tl
@@ -597,6 +631,8 @@ class _WlWindows:
             self._new(struct.unpack("<I", body)[0])
         elif self.mode == "wlr" and oid == self.wlr and op == 0:
             self._new(struct.unpack("<I", body)[0])
+        elif self.mode == "wlr" and oid == self.wlr and op == 1:
+            self.finished = True                     # zwlr_foreign_toplevel_manager_v1.finished
         elif oid in tl:
             t = tl[oid]
             if self.mode == "wlr":  # zwlr_foreign_toplevel_handle_v1
@@ -636,6 +672,8 @@ class _WlWindows:
             d = _public(t["title"], t["app_id"], states)
             if t["identifier"]:
                 d["id"] = "w" + _hash(t["identifier"], 8)
+            elif self.mode == "wlr":
+                d["id"], d["id_scope"] = _wlr_id(t["serial"]), "process"
             out.append((h, d))
         _positional_ids([d for _h, d in out])
         return out
@@ -660,7 +698,9 @@ class _WlWindows:
                            "(%s compositor, protocol mode %r)" % (env.compositor(), self.mode or "none"))
         minimized = 1 in (self.tl[h]["states"] or ())
         try:
-            seat = self.w.bind("wl_seat", 1)
+            if not self.seat:
+                self.seat = self.w.bind("wl_seat", 1)
+            seat = self.seat
             if self.mode == "cosmic":
                 mgr = self.w.bind("zcosmic_toplevel_manager_v1", 4)
                 self.w.send(mgr, 2, struct.pack("<II", self.cos_of[h], seat))
@@ -668,19 +708,56 @@ class _WlWindows:
                 if minimized:
                     self.w.send(h, 3)                            # unset_minimized
                 self.w.send(h, 4, struct.pack("<I", seat))       # activate(seat)
-            self.w.roundtrip(lambda *a: None)
+            self.w.roundtrip(self._on_ev)        # (kept-open connection: no event may be dropped)
         except (_wl.Unavailable, OSError, EOFError) as e:
             raise AppError("focus_window failed: %s" % e)
         return self.METHOD[self.mode]
 
 
-def _wl_entries() -> list[tuple]:
+def _wlr_drop():
+    ww = _WLR["ww"]
+    _WLR.update(ww=None, path=None)
+    if ww is not None:
+        try:
+            ww.close()
+        except OSError:
+            pass
+
+
+def _wl_snapshot() -> tuple:
+    """-> (listing, kept).  On wlroots the connection is kept open (module-level): its toplevel handles,
+    and with them the "i<n>" ids, stay valid while it lives (see _WIN_ID_DOC).  Other protocols: a
+    fresh snapshot (kept False: the caller closes it).  Caller holds _WLR_LOCK."""
+    ww, path = _WLR["ww"], env.wayland_socket()
+    if ww is not None:
+        if _WLR["path"] == path and time.monotonic() - _WLR["used"] <= _WLR_IDLE_S:
+            try:
+                ww.refresh()
+                _WLR["used"] = time.monotonic()
+                return ww, True
+            except AppError:
+                pass
+        _wlr_drop()
     ww = _WlWindows()
     try:
         ww.load()
-        return ww.entries()
-    finally:
+    except BaseException:
         ww.close()
+        raise
+    if ww.mode == "wlr":
+        _WLR.update(ww=ww, path=path, used=time.monotonic())
+        return ww, True
+    return ww, False
+
+
+def _wl_entries() -> list[tuple]:
+    with _WLR_LOCK:
+        ww, kept = _wl_snapshot()
+        try:
+            return ww.entries()
+        finally:
+            if not kept:
+                ww.close()
 
 
 # ------------------------------------------------------------------ X11 (EWMH)
@@ -901,27 +978,40 @@ def _x11_focus(query: str | None, wid: str | None = None) -> dict:
 
 
 def _wl_focus(query: str | None, wid: str | None = None) -> dict:
-    ww = _WlWindows()
-    try:
-        ww.load()
-        ents = ww.entries()
-        h, d = _select(ents, query, wid)
-        method = ww.activate(h)
-    finally:
-        ww.close()
+    with _WLR_LOCK:
+        ww, kept = _wl_snapshot()
+        try:
+            ents = ww.entries()
+            h, d = _select(ents, query, wid)
+            method = ww.activate(h)
+        finally:
+            if not kept:
+                ww.close()
     deadline = time.monotonic() + 2.5
     while True:
-        cur = _WlWindows()
-        try:
-            cur.load()
-            for _h2, d2 in cur.entries():
-                # handle numbers are per connection: re-find the window by its id (stable identifier
-                # hash, or for wlr list position + title, so identical twins are told apart)
-                if d2["id"] == d["id"] and d2["focused"]:
-                    return {"focused": True, "title": d2["title"], "app_id": d2["app_id"], "id": d2["id"],
+        with _WLR_LOCK:
+            if kept:
+                # wlroots: watch the SAME handle on the kept connection (the title may change on focus)
+                cur, _k = _wl_snapshot()
+                t = cur.tl.get(h) if cur is ww else None
+                if t is None:
+                    raise AppError("asked the compositor to focus %r, but the window closed (or the toplevel "
+                                   "connection was lost) before it was reported as focused" % d["title"])
+                if 2 in (t["states"] or ()):
+                    return {"focused": True, "title": t["title"], "app_id": t["app_id"], "id": d["id"],
                             "method": method}
-        finally:
-            cur.close()
+            else:
+                cur = _WlWindows()
+                try:
+                    cur.load()
+                    for _h2, d2 in cur.entries():
+                        # handle numbers are per connection: re-find the window by its id (a hash of the
+                        # protocol's stable identifier, not of the title)
+                        if d2["id"] == d["id"] and d2["focused"]:
+                            return {"focused": True, "title": d2["title"], "app_id": d2["app_id"],
+                                    "id": d2["id"], "method": method}
+                finally:
+                    cur.close()
         if time.monotonic() > deadline:
             raise AppError("asked the compositor to focus %r but it did not report the window as focused" % d["title"])
         time.sleep(0.1)

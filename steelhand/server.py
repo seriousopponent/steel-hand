@@ -815,7 +815,7 @@ def _click(a, button, count, label):
     mods = _mods(a)
     (nx, ny), p = _target(a, W, H)
     _guard((nx, ny), W, H, "click target")
-    _ptr_inp().click(nx, ny, button=button, count=count, modifiers=mods)
+    _ptr_inp().click(nx, ny, button=button, count=count, modifiers=mods, at_cursor=p is None)
     where = f"at ({_fmt(p[0])}, {_fmt(p[1])})" if p else "at the current cursor position"
     return Res(f"{label} {where}" + (f" holding {'+'.join(mods)}" if mods else "") + ".", mutating=True,
                fx=[{"t": "ripple", "x": nx, "y": ny, "count": count}])
@@ -841,7 +841,7 @@ def _a_drag(a):
     ex, ey = _norm(end[0], end[1], W, H)
     _guard((sx, sy), W, H, "drag start")
     _guard((ex, ey), W, H, "drop point")
-    _ptr_inp().drag(sx, sy, ex, ey, button="left", duration=0.5)
+    _ptr_inp().drag(sx, sy, ex, ey, button="left", duration=0.5, at_cursor=sp is None)
     s = f"({_fmt(sp[0])}, {_fmt(sp[1])})" if sp else "the current cursor position"
     return Res(f"Dragged from {s} to ({_fmt(end[0])}, {_fmt(end[1])}).", mutating=True,
                fx=[{"t": "ripple", "x": ex, "y": ey}])
@@ -882,11 +882,11 @@ def _a_scroll(a):
     note = ""
     if amt > MAX_SCROLL:
         amt, note = MAX_SCROLL, f" (capped at {MAX_SCROLL})"
-    (nx, ny), _ = _target(a, W, H)
+    (nx, ny), sp = _target(a, W, H)
     _guard((nx, ny), W, H, "scroll position")
     dx = {"left": -amt, "right": amt}.get(d, 0)
     dy = {"up": -amt, "down": amt}.get(d, 0)
-    _ptr_inp().scroll(nx, ny, dx=dx, dy=dy)
+    _ptr_inp().scroll(nx, ny, dx=dx, dy=dy, at_cursor=sp is None)
     return Res(f"Scrolled {d} by {_fmt(amt)} notches{note}.", mutating=True,
                fx=[{"t": "ripple", "x": nx, "y": ny}])
 
@@ -1113,23 +1113,53 @@ def run_action(a):
     except ActionError:
         raise
     except Exception as e:
-        if act not in NO_RELEASE_ACTIONS:
-            _safe_release()
         if getattr(e, "steelhand_abort", False):
             _safe_release()
             err = _interrupt(f"during {act} (interrupted mid-action)")
             if err.reason == "stop":
                 _ind_stopped()
             raise err from None
-        raise ActionError(f"{act} failed: {type(e).__name__}: {e}")
+        note = ""
+        if act not in NO_RELEASE_ACTIONS:
+            # a button still held here (e.g. left_mouse_down, then a mouse_move that could not cross to the
+            # other monitor) is a drag in progress: cancel it before the release, and say where it ended
+            note = _release_note(_safe_release(cancel=True))
+        msg = str(e)
+        if not note and getattr(e, "release", None):              # a drag the controller already cancelled
+            note, msg = _release_note(e.release), getattr(e, "reason", msg)
+        raise ActionError(f"{act} failed: {type(e).__name__}: {msg}" + (f" {note}" if note else ""))
 
 
-def _safe_release():
+def _release_note(info):
+    """Where a held button was let go after a failure, in screenshot coordinates ("" if nothing was held)."""
+    if not info:
+        return ""
+    try:
+        from .input import release_text
+        W, H = _dims()
+        return release_text(info, lambda p: f"({round(p[0] * W - 0.5)}, {round(p[1] * H - 0.5)}) in screenshot "
+                                            f"coordinates")
+    except Exception:
+        return "The held mouse button was released."
+
+
+def _safe_release(cancel=False):
+    """Release every key/button.  ``cancel``: a button still held is a failed drag: cancel it first
+    (InputController.cancel_held_buttons: Escape, back to where it went down) unless the kill switch is
+    engaged.  -> the cancel info (None when nothing was held / not cancelled)."""
+    info = None
     if _INPUT is not None:
+        fn = getattr(_INPUT, "cancel_held_buttons", None)
+        if cancel and callable(fn) and not kill_reason():
+            try:
+                info = fn()
+            except Exception:
+                log.exception("cancel_held_buttons failed")
         try:
             _INPUT.release_all()
         except Exception:
             log.exception("release_all failed")
+    return info
 
 
 def _res_content(res, step=None):
@@ -1368,11 +1398,13 @@ def _simple_apps_call(fn):
         raise ActionError(f"{type(e).__name__}: {e}")
 
 
-def _launch_result(shot, text):
+def _launch_result(shot, text, explicit=False):
+    """``explicit``: the caller passed settle_ms -- wait exactly that; else 3x the default settle (apps take
+    longer to appear than a click's effect)."""
     content = [_text(text)]
     want, settle = shot
     if want:
-        _attach_shot(content, settle, mult=3)  # apps take longer to appear
+        _attach_shot(content, settle, mult=1 if explicit else 3)
     _decorate(content, None, _focus_line())
     return {"content": content}
 
@@ -1387,7 +1419,7 @@ def tool_open_application(args):
     head = {"running": f"Started {name!r}; its process is running",
             "exited": f"Launched {name!r}, but its process exited at once (status 0)",
             "requested": f"Launch of {name!r} requested (not confirmed)"}.get(st, f"Launch requested for {name!r}")
-    return _launch_result(shot, f"{head}: {json.dumps(info, default=str)}")
+    return _launch_result(shot, f"{head}: {json.dumps(info, default=str)}", args.get("settle_ms") is not None)
 
 
 def tool_open_path(args):
@@ -1396,7 +1428,7 @@ def tool_open_path(args):
     _check_kill()
     _ind_action("open_path", None, 2.0)
     info = _simple_apps_call(lambda m: m.open_path(p))
-    return _launch_result(shot, f"Opened {p!r}: {json.dumps(info, default=str)}")
+    return _launch_result(shot, f"Opened {p!r}: {json.dumps(info, default=str)}", args.get("settle_ms") is not None)
 
 
 def tool_list_applications(args):
@@ -1679,8 +1711,8 @@ TOOL_DEFS = [
     ("list_windows",
      "List open windows (title, app id, window id, focused/minimized/maximized/fullscreen when known; geometry in "
      "screenshot pixels on X11) if the desktop session supports it. The focused one is marked '*'. The id can be "
-     "passed to focus_window as id (stable for the window's lifetime on X11 and COSMIC; on wlroots only until the "
-     "window set changes, as the output then says). May report 'not supported'; then use screenshots instead.",
+     "passed to focus_window as id (stable for the window's lifetime on X11 and COSMIC; on wlroots for the window's "
+     "lifetime too, but all ids go stale after about 5 idle minutes or a reconnect: a stale id is refused, list again). May report 'not supported'; then use screenshots instead.",
      {"type": "object", "properties": {}, "additionalProperties": False},
      {"title": "List windows", "readOnlyHint": True, "openWorldHint": False}, tool_list_windows),
     ("focus_window",

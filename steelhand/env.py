@@ -1107,6 +1107,35 @@ def _mons_gdk() -> list[dict]:
         return []
 
 
+def drm_connectors(root: str = "/sys/class/drm") -> tuple | None:
+    """((connector, status, enabled), ...) of every DRM display connector (sysfs, ~0.1 ms), or None
+    when there are none to read (no KMS driver, sandbox).  A monitor hot-plug changes ``status``; the
+    compositor turning an output on or off changes ``enabled``.  Writeback connectors are skipped."""
+    out = []
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return None
+    for n in names:
+        if "-" not in n or "Writeback" in n:
+            continue
+        vals = []
+        for f in ("status", "enabled"):
+            try:
+                with open(os.path.join(root, n, f), encoding="ascii", errors="replace") as fh:
+                    vals.append(fh.read().strip())
+            except OSError:
+                vals.append("")
+        if vals[0]:
+            out.append((n, vals[0], vals[1]))
+    return tuple(out) or None
+
+
+def drm_active_count(conns) -> int:
+    """Connectors that are connected AND driven (enabled) in a drm_connectors() snapshot; 0 = unknown."""
+    return sum(1 for _n, st, en in (conns or ()) if st == "connected" and en == "enabled")
+
+
 def monitors() -> list[dict]:
     """Monitors in full-desktop-screenshot pixel space (the layout's top-left corner is (0, 0),
     also when the compositor puts an output at negative coordinates); [] when nothing can tell."""

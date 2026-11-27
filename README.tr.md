@@ -380,6 +380,13 @@ takıp çıkarma ve gerçek çok monitörlü KDE, GNOME ya da X11 yalnızca biri
 birleştiricilerle kapsanmıştır. Kalibrasyon pencerelerinin üstü başka bir tam ekran pencereyle
 örtülmemelidir.
 
+İşaretçi yolunun güvenlik kuralları: monitör düzeni okunamıyorsa ve birden çok monitör olduğuna dair
+herhangi bir işaret varsa, işaretçi eylemleri kalibrasyonsuz eşlemeye düşmek yerine reddedilir;
+otomatik kalibrasyon bir düğme ya da tuş basılıyken asla başlamaz; kalibrasyonun hemen ardından
+koordinatsız eylemler reddedilir; yarıda başarısız olan bir sürükleme Escape ile iptal edilir (bu bir
+iletişim kutusunu da kapatabilir) ve düğme sürüklemenin başladığı yerde bırakılır. Sonradan takılan
+bir monitör bir sonraki işaretçi eyleminde fark edilir.
+
 ## Güvenlik
 
 - Kill switch. Şunlarla devreye girer: ekran şeridindeki Durdur düğmesi; durdurma dosyasını

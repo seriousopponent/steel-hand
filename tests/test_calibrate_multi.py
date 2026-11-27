@@ -22,7 +22,9 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from steelhand import calibrate as cal  # noqa: E402
+from steelhand import env  # noqa: E402
 from steelhand import input as inp  # noqa: E402
+from steelhand import keymap as km  # noqa: E402
 from steelhand import uinput as ui  # noqa: E402
 from steelhand.input import InputAborted, InputController, InputError  # noqa: E402
 
@@ -344,6 +346,84 @@ class TestActiveOutputPointer(unittest.TestCase):
         self.assertEqual(self.press_at(comp), [])
         self.done(c)
 
+    def keyed(self, c, comp):
+        """keyboard events into the compositor's log too (order of Escape vs. the button release)"""
+        c._kbd = Dev(lambda ev: comp.log.append(("key",) + tuple((code, v) for ty, code, v in ev
+                                                                  if ty == ui.EV_KEY)))
+
+    def test_failed_drag_is_cancelled_and_released_at_the_start(self):
+        # review finding: the crossing fails with the button held -> it used to be released wherever the
+        # pointer was (a drop at an unaimed place, here right at the monitor edge)
+        comp = FakeCompositor(rel_switches=False)
+        c, k = make(comp)
+        self.keyed(c, comp)
+        with self.assertRaises(InputError) as cm:
+            c.drag(*norm_of("eDP-1", 0.7, 0.4, k), *norm_of("HDMI-A-1", 0.3, 0.5, k), duration=0.2)
+        msg = str(cm.exception)
+        self.assertIn("could not be moved", msg)
+        self.assertIn("Escape was pressed", msg)
+        self.assertIn("released there", msg)
+        self.assertTrue(cm.exception.release["at_start"])
+        btn = [e for e in comp.log if e[0] == "btn"]
+        self.assertEqual([e[2] for e in btn], [1, 0])
+        want = logical_of("eDP-1", 0.7, 0.4)
+        self.assertAlmostEqual(btn[1][3][0], want[0], delta=0.05)     # released at the drag start
+        self.assertAlmostEqual(btn[1][3][1], want[1], delta=0.05)
+        esc = comp.log.index(("key", (km.KEY["esc"], 1)))
+        self.assertLess(comp.log.index(btn[0]), esc)                  # Escape while the button is held,
+        self.assertLess(esc, comp.log.index(btn[1]))                   # before the release
+        self.assertEqual(c._buttons_down, set())
+        self.done(c)
+
+    def test_failed_drag_after_the_kill_switch_only_releases(self):
+        comp = FakeCompositor(gain=0.05)
+        c, k = make(comp)
+        self.keyed(c, comp)
+        n = {"rel": 0}
+        orig = comp.on_rel
+
+        def on_rel(ev):
+            n["rel"] += 1
+            orig(ev)
+        c._rel = Dev(on_rel)
+        c.set_abort_check(lambda: n["rel"] >= 3)
+        with self.assertRaises(InputAborted):
+            c.drag(*norm_of("eDP-1", 0.7, 0.4, k), *norm_of("HDMI-A-1", 0.3, 0.5, k), duration=0.2)
+        btn = [e for e in comp.log if e[0] == "btn"]
+        self.assertEqual([e[2] for e in btn], [1, 0])                 # never left held ...
+        self.assertFalse([e for e in comp.log if e[0] == "key"])      # ... and no key
+        i = comp.log.index(btn[1])
+        self.assertFalse([e for e in comp.log[i - 1:i] if e[0] == "abs"])   # no motion back before it
+        self.done(c)
+
+    def test_relative_device_is_ready_before_a_crossing_drag_presses(self):
+        comp = FakeCompositor()
+        c, k = make(comp)
+        c._rel = None
+        made = []
+
+        def create(settle, poll):
+            made.append((len([e for e in comp.log if e[0] == "btn"]), poll))
+            return Dev(comp.on_rel)
+        with mock.patch.object(ui, "create_rel_pointer", side_effect=create):
+            c.drag(*norm_of("eDP-1", 0.7, 0.4, k), *norm_of("HDMI-A-1", 0.3, 0.5, k), duration=0.2)
+        self.assertEqual(len(made), 1)
+        self.assertEqual(made[0][0], 0)                 # created before the button went down
+        self.assertTrue(callable(made[0][1]))           # with the kill switch polled meanwhile
+        # the kill switch during that wait: nothing pressed
+        comp = FakeCompositor()
+        c2, k = make(comp)
+        c2._rel = None
+
+        def stopped(settle, poll):
+            raise InputAborted()
+        with mock.patch.object(ui, "create_rel_pointer", side_effect=stopped):
+            with self.assertRaises(InputAborted):
+                c2.drag(*norm_of("eDP-1", 0.7, 0.4, k), *norm_of("HDMI-A-1", 0.3, 0.5, k), duration=0.2)
+        self.assertEqual(self.press_at(comp), [])
+        self.done(c)
+        self.done(c2)
+
     def test_cursor_position_uses_calibration(self):
         comp = FakeCompositor()
         comp.active, comp.pos = "HDMI-A-1", list(logical_of("HDMI-A-1", 0.5, 0.5))
@@ -519,6 +599,159 @@ class TestAutoCalibration(unittest.TestCase):
             rc.assert_not_called()
         self.done(c)
 
+    def test_auto_calibration_refused_while_a_button_or_key_is_held(self):
+        self.mons.mons = ENV_MONS[:1]
+        c, comp = self.controller()
+        c._active_provider = None
+        c._get_keymap = lambda refresh=False: km.build_keymap(km.RMLVO(layout="us"))
+        c.move(0.5, 0.5, instant=True)
+        c.button_down("left")
+        self.mons.mons = ENV_MONS                    # a second monitor appears while the button is down
+        n = len(comp.log)
+        with mock.patch.object(cal, "run_child") as rc:
+            with self.assertRaises(InputError) as cm:
+                c.move(0.2, 0.2)                     # would have dragged through the calibration motions
+            rc.assert_not_called()
+            self.assertIn("still held", str(cm.exception))
+            self.assertIn("nothing was sent", str(cm.exception))
+            self.assertEqual(comp.log[n:], [])
+            c.button_up("left")
+            c.key_down("ctrl")
+            with self.assertRaises(InputError) as cm:
+                c.click(0.2, 0.2)
+            self.assertIn("still held", str(cm.exception))
+            rc.assert_not_called()
+            c.key_up("ctrl")
+        self.done(c)
+
+    def test_coordinate_less_actions_refused_right_after_auto_calibration(self):
+        c, comp = self.controller()
+        k = cal.Calibration(per_output_data())
+        here = norm_of("eDP-1", 0.5, 0.5, k)
+        for what, fn in (("pressed", lambda: c.button_down("left")),
+                         ("clicked", lambda: c.click(*here, at_cursor=True)),
+                         ("scrolled", lambda: c.scroll(*here, dy=1, at_cursor=True)),
+                         ("dragged", lambda: c.drag(*here, *norm_of("eDP-1", 0.6, 0.6, k), at_cursor=True))):
+            if os.path.exists(self.path):
+                os.remove(self.path)                 # uncalibrated again
+            with mock.patch.object(cal, "run_child", side_effect=self.write_ok) as rc:
+                with self.assertRaises(InputError) as cm:
+                    fn()
+                self.assertEqual(rc.call_count, 1, what)
+            self.assertIn("ran just now", str(cm.exception))
+            self.assertIn(f"nothing was {what}", str(cm.exception))
+            self.assertIn("retry with a coordinate", str(cm.exception))
+            self.assertEqual([e for e in comp.log if e[0] == "btn"], [], what)
+            self.assertEqual(c._buttons_down, set())
+        with mock.patch.object(cal, "run_child") as rc:   # calibration stored now: the same press works
+            c.button_down("left")
+            c.button_up("left")
+            rc.assert_not_called()
+        self.assertEqual([e[2] for e in comp.log if e[0] == "btn"], [1, 0])
+        self.done(c)
+
+    def test_unreadable_layout_refused_when_several_monitors_are_known(self):
+        cal.save(cal.merge(None, per_output_data()), self.path)
+        k = cal.Calibration(per_output_data())
+        with mock.patch.object(env, "drm_connectors", return_value=None):
+            c, comp = self.controller()
+            c.click(*norm_of("eDP-1", 0.5, 0.5, k))        # layout read: 2 monitors
+            self.mons.mons = []                           # env.monitors() fails (tool timeout ...)
+            n = len(comp.log)
+            with self.assertRaises(InputError) as cm:
+                c.click(0.3, 0.3)
+            self.assertIn("cannot be read right now", str(cm.exception))
+            self.assertIn("has 2 monitors", str(cm.exception))
+            self.assertEqual(comp.log[n:], [])            # no identity-mapped guess
+            self.assertIn("last known: 2", c.calibration_info()["summary"])
+            self.mons.mons = ENV_MONS
+            with mock.patch.object(c._cal_resolver, "state", side_effect=RuntimeError("broken file")):
+                with self.assertRaises(InputError) as cm:
+                    c.move(0.3, 0.3)
+            self.assertIn("calibration lookup failed: RuntimeError: broken file", str(cm.exception))
+            self.assertEqual(comp.log[n:], [])
+            c.click(*norm_of("eDP-1", 0.5, 0.5, k))        # readable again: works
+            self.done(c)
+            # nothing read yet, but the compositor's output list says 2: refused too
+            self.mons.mons = []
+            c, comp = self.controller()
+            c._locator_outputs = lambda: 2
+            with self.assertRaises(InputError) as cm:
+                c.move(0.3, 0.3)
+            self.assertIn("wl_output list has 2 monitors", str(cm.exception))
+            self.done(c)
+
+    def test_unreadable_layout_on_a_single_monitor_keeps_working(self):
+        one = (("card0-eDP-1", "connected", "enabled"), ("card0-DP-1", "disconnected", "disabled"))
+        self.mons.mons = ENV_MONS[:1]
+        with mock.patch.object(env, "drm_connectors", return_value=one):
+            c, comp = self.controller()
+            c._active_provider = None
+            c.move(0.5, 0.5, instant=True)
+            self.mons.mons = []                           # the query fails from now on
+            c.move(0.5, 0.25, instant=True)               # identity: exact on one monitor
+            self.assertEqual(c._ptr.events[-2:], [(ui.EV_ABS, ui.ABS_X, 32768), (ui.EV_ABS, ui.ABS_Y, 16384)])
+            self.done(c)
+        two = one[:1] + (("card1-HDMI-A-1", "connected", "enabled"),)
+        with mock.patch.object(env, "drm_connectors", return_value=two):
+            c, comp = self.controller()                   # never read, but the kernel drives 2 displays
+            with self.assertRaises(InputError) as cm:
+                c.move(0.5, 0.25, instant=True)
+            self.assertIn("display connectors has 2 monitors", str(cm.exception))
+            self.done(c)
+
+    def test_same_layout_from_another_monitor_tool_needs_no_recalibration(self):
+        cal.save(cal.merge(None, per_output_data()), self.path)
+        self.assertEqual(cal.fingerprint([dict(m, source="wlr-randr") for m in ENV_MONS]), cal.fingerprint(ENV_MONS))
+        # mixed scales: another tool rounds HDMI-A-1 1 px differently -> another fingerprint, same layout
+        alt = [dict(m, width=m["width"] + (1 if m["name"] == "HDMI-A-1" else 0)) for m in ENV_MONS]
+        self.assertNotEqual(cal.fingerprint(alt), cal.fingerprint(ENV_MONS))
+        self.mons.mons = alt
+        c, comp = self.controller()
+        with mock.patch.object(cal, "run_child") as rc:
+            c.click(*norm_of("HDMI-A-1", 0.5, 0.5, cal.Calibration(per_output_data())))
+            rc.assert_not_called()
+        self.done(c)
+        store = cal.load(self.path)
+        for other in ([dict(m, name=m["name"] + "x") for m in ENV_MONS],              # other connectors
+                      [dict(m, width=m["width"] + 5) for m in ENV_MONS],             # really resized
+                      [dict(m, scale=1.25) for m in ENV_MONS],                        # rescaled
+                      ENV_MONS[:1]):
+            self.assertIsNone(cal.entry_for(store, cal.fingerprint(other), monitors=other))
+
+    def test_cursor_position_uses_the_stored_calibration_without_a_pointer_action(self):
+        cal.save(cal.merge(None, per_output_data()), self.path)
+        k = cal.Calibration(per_output_data())
+        comp = FakeCompositor()
+        comp.active, comp.pos = "HDMI-A-1", list(logical_of("HDMI-A-1", 0.5, 0.5))
+
+        class Loc:
+            def query_detail(self):
+                m = comp.mon(comp.active)
+                return {"output": comp.active, "rect": tuple(m["logical"]), "global": tuple(comp.pos),
+                        "norm": (0.5, 0.5)}           # union-normalized: wrong on mixed scales
+
+            def close(self):
+                pass
+        c = InputController(backend="uinput")         # built-in position query
+        c._backend, c._backend_why = "uinput", "test"
+        c._cal_resolver = cal.Resolver(self.path, ttl=0, monitors_fn=self.mons)
+        c._locator = Loc()
+        with mock.patch.object(inp._km, "session_type", return_value="wayland"), \
+                mock.patch.object(cal, "run_child") as rc:
+            p = c.pointer_position()
+            rc.assert_not_called()
+        want = norm_of("HDMI-A-1", 0.5, 0.5, k)
+        self.assertAlmostEqual(p[0], want[0], delta=1e-6)
+        self.assertAlmostEqual(p[1], want[1], delta=1e-6)
+        self.assertIsNone(c._cal)                     # no pointer action state was touched
+        os.remove(self.path)                          # uncalibrated layout: answer, but never calibrate
+        with mock.patch.object(inp._km, "session_type", return_value="wayland"), \
+                mock.patch.object(cal, "run_child") as rc:
+            self.assertEqual(c.pointer_position(), (0.5, 0.5))
+            rc.assert_not_called()
+        c.close()
+
     def test_resolver_ttl(self):
         r = cal.Resolver(self.path, ttl=60, monitors_fn=self.mons)
         cal.save(cal.merge(None, per_output_data()), self.path)
@@ -528,6 +761,83 @@ class TestAutoCalibration(unittest.TestCase):
         r.invalidate()
         self.assertIsNone(r.get())
         self.assertEqual(r.state()["monitors"], 1)
+
+
+class TestLayoutRecheck(unittest.TestCase):
+    """The per-action layout re-check: cheap on one monitor, bounded in time, hot-plug seen at once."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.calls = 0
+        self.mons = ENV_MONS[:1]
+        self.sig = ("card0-eDP-1", "connected", "enabled")
+        self.t = [1000.0]
+
+    def fn(self):
+        self.calls += 1
+        return self.mons
+
+    def resolver(self, signal=True, **kw):
+        r = cal.Resolver(os.path.join(self.tmp.name, "c.json"), ttl=2.0, single_ttl=30.0, budget=kw.pop("budget", 1.0),
+                         monitors_fn=kw.pop("fn", self.fn), signal_fn=(lambda: self.sig) if signal else None)
+        r._clock = lambda: self.t[0]
+        return r
+
+    def test_single_monitor_rechecks_rarely_but_sees_a_hotplug_at_once(self):
+        r = self.resolver()
+        self.assertEqual(r.state()["monitors"], 1)
+        for _ in range(10):                      # 10 pointer actions over 25 s: no monitor query
+            self.t[0] += 2.5
+            r.state()
+        self.assertEqual(self.calls, 1)
+        self.t[0] += 6
+        r.state()
+        self.assertEqual(self.calls, 2)          # the long TTL still re-reads now and then
+        self.mons, self.sig = ENV_MONS, ("card0-eDP-1", "connected", "enabled", "HDMI-A-1 connected")
+        self.t[0] += 0.1
+        self.assertEqual(r.state()["monitors"], 2)   # hot-plug: re-read on the very next action
+        self.t[0] += 2.5
+        r.state()
+        self.assertEqual(self.calls, 4)          # several monitors: the short TTL again
+
+    def test_without_a_signal_the_short_ttl_stays(self):
+        r = self.resolver(signal=False)
+        r.state()
+        self.t[0] += 2.5
+        r.state()
+        self.assertEqual(self.calls, 2)
+
+    def test_a_slow_monitor_query_is_bounded(self):
+        import threading
+        go = threading.Event()
+
+        def slow():
+            self.calls += 1
+            go.wait(10)
+            return ENV_MONS
+        r = self.resolver(fn=slow, budget=0.2)
+        t0 = time.monotonic()
+        st = r.state()
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertIsNone(st["fingerprint"])
+        self.assertIn("has not answered within 0.2 s", st["status"])
+        t0 = time.monotonic()
+        r.state()                                # still running: no second wait, no second query
+        self.assertLess(time.monotonic() - t0, 0.1)
+        go.set()
+        time.sleep(0.05)
+        self.assertEqual(r.state()["monitors"], 2)   # its late answer is used
+        self.assertEqual(self.calls, 1)
+
+    def test_a_failing_query_is_retried_with_a_growing_interval(self):
+        self.mons = []
+        r = self.resolver(signal=False)
+        for _ in range(40):                      # 40 actions, 1 s apart
+            r.state()
+            self.t[0] += 1.0
+        self.assertLessEqual(self.calls, 6)
+        self.assertEqual(r.state()["last_known_monitors"], 0)
 
 
 class TestRunChild(unittest.TestCase):
@@ -603,6 +913,155 @@ class TestRunChild(unittest.TestCase):
         with self.assertRaises(InputAborted):
             cal.run_child(timeout=20, python=p, poll=poll)
         self.assertDead(self._alive(os.path.join(d, "gc")))
+
+
+def fake_gi(n_monitors=1):
+    """Just enough of gi (Gtk/Gdk/GLib) for calibrate._run: windows that become fullscreen at once and a
+    main loop running idle/timeout callbacks.  -> (sys.modules patch dict, shared state)."""
+    import threading
+    import types
+    st = {"destroyed": False, "lock": threading.Lock(), "idle": [], "timers": {}, "n": [0]}
+
+    class MainLoop:
+        def __init__(self):
+            self.running = False
+
+        def run(self):
+            self.running = True
+            while self.running:
+                with st["lock"]:
+                    todo, st["idle"][:] = list(st["idle"]), []
+                    now = time.monotonic()
+                    due = [(k, fn) for k, (t, fn) in st["timers"].items() if t <= now]
+                    for k, _fn in due:
+                        del st["timers"][k]
+                for fn in todo + [fn for _k, fn in due]:
+                    fn()
+                time.sleep(0.005)
+
+        def quit(self):
+            self.running = False
+
+    def idle_add(fn, *a):
+        with st["lock"]:
+            st["idle"].append(lambda: fn(*a))
+        return 0
+
+    def timeout_add(ms, fn, *a):
+        with st["lock"]:
+            st["n"][0] += 1
+            st["timers"][st["n"][0]] = (time.monotonic() + ms / 1000.0, lambda: fn(*a))
+            return st["n"][0]
+
+    def source_remove(k):
+        with st["lock"]:
+            st["timers"].pop(k, None)
+    GLib = types.SimpleNamespace(MainLoop=MainLoop, idle_add=idle_add, timeout_add=timeout_add,
+                                 source_remove=source_remove)
+
+    class Geo:
+        def __init__(self, i):
+            self.x, self.y, self.width, self.height = i * 1920, 0, 1920, 1080
+
+    class Mon:
+        def __init__(self, i):
+            self.i = i
+
+        def get_geometry(self):
+            return Geo(self.i)
+
+        def get_model(self):
+            return f"M{self.i}"
+
+        def get_scale_factor(self):
+            return 1
+
+        def is_primary(self):
+            return self.i == 0
+
+    class Disp:
+        def get_n_monitors(self):
+            return n_monitors
+
+        def get_monitor(self, i):
+            return Mon(i)
+
+        def get_monitor_at_window(self, w):
+            return Mon(w.mon)
+    disp = Disp()
+    WindowState = types.SimpleNamespace(FULLSCREEN=16)
+    Gdk = types.SimpleNamespace(Display=types.SimpleNamespace(get_default=lambda: disp),
+                                EventMask=types.SimpleNamespace(POINTER_MOTION_MASK=4, ENTER_NOTIFY_MASK=8),
+                                WindowState=WindowState)
+
+    class Widget:
+        def __init__(self, **_kw):
+            self.cbs = {}
+            self.mon = 0
+
+        def connect(self, sig, cb):
+            self.cbs[sig] = cb
+
+        def __getattr__(self, name):          # set_decorated, add, add_events, unfullscreen ...
+            return lambda *a, **k: None
+
+    class Window(Widget):
+        def fullscreen_on_monitor(self, _screen, i):
+            self.mon = i
+
+        def get_screen(self):
+            return None
+
+        def get_window(self):
+            return self
+
+        def show_all(self):
+            self.cbs["window-state-event"](self, types.SimpleNamespace(new_window_state=16))
+
+        def destroy(self):
+            st["destroyed"] = True
+    Gtk = types.SimpleNamespace(init_check=lambda argv: (True, argv), Window=Window, DrawingArea=Widget,
+                                events_pending=lambda: False, main_iteration_do=lambda block: None)
+    gi = types.ModuleType("gi")
+    gi.require_version = lambda *a: None
+    repo = types.ModuleType("gi.repository")
+    repo.Gdk, repo.GLib, repo.Gtk = Gdk, GLib, Gtk
+    gi.repository = repo
+    return {"gi": gi, "gi.repository": repo}, st
+
+
+class TestRunWorkerStop(unittest.TestCase):
+    def test_worker_stops_before_results_are_read_or_windows_destroyed(self):
+        # review finding: after the hard stop the worker got th.join(1.0) and could keep moving the pointer
+        # (and appending samples) while the results were read and the windows destroyed
+        mods, st = fake_gi()
+        moves = []
+        t0 = time.monotonic()
+
+        class Ctl:
+            def __init__(self, backend=None, abort_check=None):
+                self.abort_check = abort_check
+
+            def available(self):
+                return True, ""
+
+            def _pointer(self):                 # a step that does not poll anything (device pick-up)
+                time.sleep(max(0.0, t0 + 3.8 - time.monotonic()))
+
+            def _move_device(self, dx, dy):
+                moves.append(st["destroyed"])
+
+            def close(self):
+                pass
+        with mock.patch.dict(sys.modules, mods), mock.patch.object(inp, "InputController", Ctl), \
+                mock.patch.object(cal, "current_monitors", return_value=ENV_MONS[:1]):
+            res = cal._run(2, 0.5, False, os.path.join(tempfile.gettempdir(), "never-written.json"),
+                           lambda: False, True, True)
+        time.sleep(max(0.0, t0 + 4.4 - time.monotonic()))   # a worker that was left running has moved by now
+        self.assertTrue(moves, "the worker never resumed")
+        self.assertNotIn(True, moves, "the pointer was moved after the calibration windows were destroyed")
+        self.assertTrue(res["error"])
+        self.assertFalse(res["written"])
 
 
 class TestRunGuards(unittest.TestCase):

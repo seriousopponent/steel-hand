@@ -375,6 +375,13 @@ monitors, stacked real monitors, hot-plugging while the server runs and real mul
 GNOME or X11 are covered by unit tests or nested compositors only. The calibration windows must not
 be covered by another fullscreen window.
 
+Safety rules of the pointer path: when the monitor layout cannot be read and there is any sign of
+several monitors, pointer actions are refused instead of using the uncalibrated mapping; the
+automatic calibration never starts while a button or key is held; right after it ran, actions
+without a coordinate are refused; a drag that fails part-way is cancelled with Escape (which may
+also close a dialog) and the button is released at the drag start. A hot-plugged monitor is
+noticed on the next pointer action.
+
 ## Safety
 
 - Kill switch. It is engaged by: the Stop button on the on-screen banner; creating the stop file

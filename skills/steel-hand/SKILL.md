@@ -81,8 +81,8 @@ Arguments of `computer`: `coordinate` [x, y], `start_coordinate` [x, y] (drag st
 Check `list_windows` (title, app_id, id, focused, minimized, maximized, fullscreen) when keystrokes
 might go to the wrong place. `focus_window` takes part of a title or the app id as `query` (ambiguous queries
 are rejected with the candidates and their ids), or a window's `id` from `list_windows` instead: use `id` when
-several windows share a title. A stale id is refused and nothing is focused; list again (on wlroots ids are list
-positions that go stale when windows open, close or are retitled). Both may answer "not supported" (GNOME on Wayland has neither;
+several windows share a title. A stale id is refused and nothing is focused; list again (on wlroots all ids
+go stale after about 5 idle minutes; a closed window's id never names another window). Both may answer "not supported" (GNOME on Wayland has neither;
 `focus_window` exists only on X11 window managers, COSMIC and wlroots compositors such as sway
 and labwc); then rely on screenshots, `alt+Tab`
 and clicking inside the intended window. Do not type into an unknown focus.
@@ -156,7 +156,9 @@ choose another route or ask the user.
 - Several monitors: the first pointer action may take about 7 s because Steel Hand calibrates itself
   (dark fullscreen windows flash briefly). An error saying there is "no pointer calibration", a point
   "cannot be reached" or the pointer "did not land where aimed" means nothing was pressed: take a new
-  screenshot and retry once. If it repeats, do not work around it; ask the human to run
+  screenshot and retry once (with a coordinate: right after a calibration, clicks and scrolls "at the
+  current position" are refused). A drag that fails part-way is cancelled with Escape and the button is
+  released at the drag start; check the screenshot. If it repeats, do not work around it; ask the human to run
   `python3 -m steelhand.calibrate` in a terminal.
 - No on-screen overlay: needs pycairo and GTK 3 (`python3-cairo`, `gir1.2-gtk-3.0`);
   `STEELHAND_INDICATOR` controls it.

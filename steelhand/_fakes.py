@@ -68,6 +68,10 @@ def _fail(name):
         raise InputError("fake failure in " + name)
 
 
+def _cur(at_cursor):
+    return {"at_cursor": True} if at_cursor else {}
+
+
 class InputController:
     """STEELHAND_FAKE_TYPE_MS=N: type_text takes N ms per character and honours the kill switch
     (abort check polled per character) like the real controller.
@@ -108,14 +112,16 @@ class InputController:
     def button_up(self, button="left"):
         _fail("button_up"); _rec("button_up", button)
 
-    def click(self, nx, ny, button="left", count=1, modifiers=None):
-        _fail("click"); _rec("click", nx, ny, button, count, modifiers); self._pos = (nx, ny)
+    # at_cursor (the target is the position read from pointer_position()) is recorded only when set
+    def click(self, nx, ny, button="left", count=1, modifiers=None, at_cursor=False):
+        _fail("click"); _rec("click", nx, ny, button, count, modifiers, **_cur(at_cursor)); self._pos = (nx, ny)
 
-    def drag(self, nx1, ny1, nx2, ny2, button="left", duration=0.5):
-        _fail("drag"); _rec("drag", nx1, ny1, nx2, ny2, button, duration); self._pos = (nx2, ny2)
+    def drag(self, nx1, ny1, nx2, ny2, button="left", duration=0.5, at_cursor=False):
+        _fail("drag"); _rec("drag", nx1, ny1, nx2, ny2, button, duration, **_cur(at_cursor))
+        self._pos = (nx2, ny2)
 
-    def scroll(self, nx, ny, dx=0, dy=0):
-        _fail("scroll"); _rec("scroll", nx, ny, dx, dy); self._pos = (nx, ny)
+    def scroll(self, nx, ny, dx=0, dy=0, at_cursor=False):
+        _fail("scroll"); _rec("scroll", nx, ny, dx, dy, **_cur(at_cursor)); self._pos = (nx, ny)
 
     def check_combo(self, combo, single=False):
         for part in ([combo] if single else combo.split()):

@@ -1537,3 +1537,144 @@ class TestFocusAwareness(unittest.TestCase):
         self.assertEqual(recs[2]["args"]["expect_window"], {"len": 20})
         self.assertFalse(recs[2]["ok"])
         self.assertIn("Refused", recs[2]["error"])
+
+
+class TestReviewFixes2(unittest.TestCase):
+    """In-process: a real InputController on fake devices behind the server (nothing reaches the desktop)."""
+
+    def setUp(self):
+        from unittest import mock
+        sys.path.insert(0, ROOT)
+        from steelhand import server
+        self.s, self.mock = server, mock
+        self.home = tempfile.mkdtemp(prefix="sh-rf2-")
+        self.addCleanup(shutil.rmtree, self.home, True)
+        env = {"HOME": self.home, "STEELHAND_FAKE_BACKENDS": "1", "STEELHAND_FAKE_LOG": os.path.join(self.home, "f.log"),
+               "STEELHAND_SETTLE_MS": "0", "STEELHAND_POINTER_INSTANT": "1"}
+        p = mock.patch.dict(os.environ, env)
+        p.start()
+        self.addCleanup(p.stop)
+        for k in ("STEELHAND_DISABLED", "STEELHAND_STOP_FILE", "XDG_CONFIG_HOME"):
+            os.environ.pop(k, None)
+        server._WIN.update(last=None, unsupported=False, busy=False)
+        self.addCleanup(setattr, server, "_INPUT", None)
+
+    def controller(self):
+        from steelhand import input as inp
+        from steelhand import keymap as km
+        log = []
+
+        class Dev:
+            supports_hires = True
+
+            def __init__(self, tag):
+                self.tag = tag
+
+            def emit(self, events, syn=True):
+                log.append((self.tag, list(events)))
+
+            def close(self):
+                pass
+        c = inp.InputController(backend="uinput", position_provider=None)
+        c._backend, c._backend_why = "uinput", "test"
+        c._ptr, c._kbd = Dev("ptr"), Dev("kbd")
+        c._calibration = lambda: None
+        us = km.build_keymap(km.RMLVO(layout="us"))
+        c._get_keymap = lambda refresh=False: us
+        c.set_abort_check(self.s.abort_requested)
+        self.s._INPUT = c
+        self.addCleanup(lambda: (setattr(c, "_ptr", None), setattr(c, "_kbd", None), c.close()))
+        return c, log
+
+    def call(self, tool="computer", **a):
+        r = self.s.call_tool(tool, a)
+        return r, "\n".join(x["text"] for x in r["content"] if x["type"] == "text")
+
+    def test_failed_held_move_is_cancelled_and_reports_where_it_was_released(self):
+        # left_mouse_down, then a mouse_move that fails with the button held (e.g. a refused monitor-edge
+        # crossing): Escape, back to where the button went down, release there -- and say so
+        from steelhand import keymap as km
+        from steelhand import uinput as ui
+        from steelhand.input import InputError
+        c, log = self.controller()
+        r, _t = self.call(action="left_mouse_down", coordinate=[400, 300], screenshot=False)
+        self.assertFalse(r["isError"])
+
+        def refused(*_a, **_k):
+            raise InputError("refused: the pointer could not be moved from monitor A onto monitor B")
+        c._glide = refused
+        r, text = self.call(action="mouse_move", coordinate=[1200, 500], screenshot=False)
+        self.assertTrue(r["isError"])
+        self.assertIn("could not be moved", text)
+        self.assertIn("Escape was pressed", text)
+        self.assertIn("released there, at (400, 300) in screenshot coordinates", text)
+        flat = [(tag, e) for tag, evs in log for e in evs]
+        esc = flat.index(("kbd", (ui.EV_KEY, km.KEY["esc"], 1)))
+        down = flat.index(("ptr", (ui.EV_KEY, ui.BTN_LEFT, 1)))
+        up = flat.index(("ptr", (ui.EV_KEY, ui.BTN_LEFT, 0)))
+        self.assertLess(down, esc)
+        self.assertLess(esc, up)
+        self.assertEqual(c._buttons_down, set())
+
+    def test_failed_held_move_after_stop_only_releases(self):
+        from steelhand import uinput as ui
+        c, log = self.controller()
+        self.call(action="left_mouse_down", coordinate=[400, 300], screenshot=False)
+        with self.mock.patch.object(self.s, "kill_reason", lambda: "stop"):
+            self.assertIsNone(self.s._safe_release(cancel=True))      # server side: no cancel at all
+        flat = [(tag, e) for tag, evs in log for e in evs]
+        self.assertIn(("ptr", (ui.EV_KEY, ui.BTN_LEFT, 0)), flat)
+        self.assertFalse([e for tag, e in flat if tag == "kbd" and e[2] == 1])   # no key pressed
+        self.assertEqual(c._buttons_down, set())
+        # controller side: the kill switch engaged -> release only, no key, no motion
+        self.call(action="left_mouse_down", coordinate=[400, 300], screenshot=False)
+        n = len(log)
+        c.set_abort_check(lambda: True)
+        info = c.cancel_held_buttons()
+        self.assertTrue(info["stopped"])
+        self.assertEqual(log[n:], [("ptr", [(ui.EV_KEY, ui.BTN_LEFT, 0)])])
+
+    def test_coordinate_less_pointer_actions_are_marked_at_cursor(self):
+        c, _log = self.controller()
+        seen = []
+        for name in ("click", "scroll", "drag"):
+            setattr(c, name, (lambda n: lambda *a, **k: seen.append((n, k.get("at_cursor"))))(name))
+        c._pos = (0.5, 0.5)
+        self.call(action="left_click", screenshot=False)
+        self.call(action="left_click", coordinate=[10, 10], screenshot=False)
+        self.call(action="scroll", scroll_direction="down", screenshot=False)
+        self.call(action="left_click_drag", coordinate=[10, 10], screenshot=False)
+        self.call(action="left_click_drag", start_coordinate=[5, 5], coordinate=[10, 10], screenshot=False)
+        self.assertEqual(seen, [("click", True), ("click", False), ("scroll", True), ("drag", True), ("drag", False)])
+
+    def test_explicit_settle_ms_of_open_application_is_not_tripled(self):
+        # review finding: settle_ms=6000 waited 18 s (x3 meant for the default settle)
+        waits = []
+        with self.mock.patch.object(self.s, "_sleep_unless_aborted", lambda s: waits.append(round(s, 3)) or True), \
+                self.mock.patch.dict(os.environ, {"STEELHAND_SETTLE_MS": "200"}):
+            self.call("open_application", name="gedit", settle_ms=300)
+            self.call("open_application", name="gedit")
+            self.call("open_path", path=self.home, settle_ms=100)
+        self.assertEqual(waits, [0.3, 0.6, 0.1])
+
+    def test_drag_failing_mid_way_says_where_the_button_was_released(self):
+        from steelhand.input import InputError
+        c, log = self.controller()
+        orig = c._btn
+
+        def btn(code, down):
+            orig(code, down)
+            if down:                                    # the device dies right after the press
+
+                def dead(*_a):
+                    raise InputError("input injection failed: No such device")
+                c._move_abs = dead
+        c._btn = btn
+        r, text = self.call(action="left_click_drag", start_coordinate=[100, 200], coordinate=[900, 600],
+                            screenshot=False)
+        self.assertTrue(r["isError"])
+        self.assertIn("No such device", text)
+        self.assertIn("could not be moved back", text)
+        self.assertIn("released where the pointer was, at (100, 200) in screenshot coordinates", text)
+        self.assertNotIn("normalized", text)                # worded once, in screenshot pixels
+        self.assertEqual(c._buttons_down, set())

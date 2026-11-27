@@ -42,12 +42,18 @@ FLAVOURS = {
 class FakeCompositor:
     """windows: list of dicts {title, app_id, states:[ints]}"""
 
-    def __init__(self, flavour: str, windows: list[dict], focus_follows: bool = False):
+    def __init__(self, flavour: str, windows: list[dict], focus_follows: bool = False,
+                 retitle_on_focus: str | None = None):
         """focus_follows: a wlr activate(seat) really moves the 'activated' state (2) to that
-        window (and unset_minimized clears 'minimized' (1)), as sway/labwc do; later
-        connections see the new states."""
+        window (and unset_minimized clears 'minimized' (1)), as sway/labwc do; the connected
+        client gets the new states (state + done events, like wlroots), later connections see them too.
+        retitle_on_focus: the activated window changes its title to this (apps that show focus in
+        their title)."""
         self.flavour, self.windows = flavour, windows
         self.focus_follows = focus_follows
+        self.retitle_on_focus = retitle_on_focus
+        self._inject: list = []                 # callables(ctx) -> bytes, run in the serving thread
+        self._ilock = threading.Lock()
         self.wlr_requests: list[tuple[str, str]] = []   # (request, window title) in arrival order
         self.dir = tempfile.mkdtemp(prefix="sh-fakewl-")
         self.path = os.path.join(self.dir, "wl-fake")
@@ -58,6 +64,22 @@ class FakeCompositor:
         self.activated: list[int] = []
         self.t = threading.Thread(target=self._serve, daemon=True)
         self.t.start()
+
+    def replace_window(self, idx: int, window: dict):
+        """wlr: window idx closes and `window` opens (appended), announced to the connected client."""
+        def ev(ctx):
+            h = ctx["handles"].pop(idx)
+            self.windows.pop(idx)
+            out = msg(h, 6)                                   # closed
+            nh = ctx["next"][0]
+            ctx["next"][0] += 1
+            ctx["handles"].append(nh)
+            self.windows.append(window)
+            out += msg(ctx["mgr"], 0, struct.pack("<I", nh)) + msg(nh, 0, pstr(window["title"])) \
+                + msg(nh, 1, pstr(window["app_id"])) + msg(nh, 4, parr(window.get("states", []))) + msg(nh, 5)
+            return out
+        with self._ilock:
+            self._inject.append(ev)
 
     def close(self):
         self.stop_flag = True
@@ -95,9 +117,14 @@ class FakeCompositor:
         next_srv = [0xFF000000]
         reg = [0]
         handles: list[int] = []
+        ctx = {"handles": handles, "next": next_srv, "mgr": 0}
         c.settimeout(0.05)
         end = time.time() + 20
         while not self.stop_flag and time.time() < end:
+            with self._ilock:
+                todo, self._inject[:] = list(self._inject), []
+            for fn in todo:
+                c.sendall(fn(ctx))
             now = time.time()
             for item in [d for d in delayed if d[0] <= now]:
                 delayed.remove(item)
@@ -130,6 +157,8 @@ class FakeCompositor:
                     off = 8 + ((n + 3) & ~3)
                     _ver, nid = struct.unpack_from("<II", body, off)
                     bound[nid] = iface
+                    if iface == "zwlr_foreign_toplevel_manager_v1":
+                        ctx["mgr"] = nid
                     if iface in ("ext_foreign_toplevel_list_v1", "zwlr_foreign_toplevel_manager_v1"):
                         for i, w in enumerate(self.windows):
                             h = next_srv[0]
@@ -166,5 +195,11 @@ class FakeCompositor:
                             for o in self.windows:
                                 o["states"] = [x for x in o.get("states", []) if x != 2]
                             w["states"] = w.get("states", []) + [2]
+                            if self.retitle_on_focus:
+                                w["title"] = self.retitle_on_focus
+                                out += msg(oid, 0, pstr(w["title"]))
+                    if self.focus_follows:            # wlroots: state + done to the connected client
+                        for hh, o in zip(handles, self.windows):
+                            out += msg(hh, 4, parr(o.get("states", []))) + msg(hh, 5)
                 if out:
                     c.sendall(out)

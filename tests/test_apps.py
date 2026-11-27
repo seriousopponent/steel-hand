@@ -375,9 +375,11 @@ class FakeWayland(unittest.TestCase):
     def test_wlr_positional_ids_focus_the_right_twin(self):
         fc = self.twins("wlr", "sway", focus_follows=True)
         ws = apps.list_windows()
-        self.assertEqual([w["id_scope"] for w in ws], ["listing"] * 3)
+        self.assertEqual([w["id_scope"] for w in ws], ["process"] * 3)
         self.assertEqual([w["id"] for w in ws], [w["id"] for w in apps.list_windows()])
-        self.assertRegex(ws[1]["id"], r"^i1-[0-9a-f]{4}$")
+        self.assertEqual(len({w["id"] for w in ws}), 3)
+        for w in ws:
+            self.assertRegex(w["id"], r"^i[0-9]+-[0-9a-f]{4}$")
         r = apps.focus_window(id=ws[1]["id"])
         self.assertEqual((r["focused"], r["id"], r["method"]), (True, ws[1]["id"], "wlr-foreign-toplevel"))
         self.assertEqual(fc.activated, [0xFF000001])      # handle of the 2nd toplevel on that connection
@@ -385,6 +387,36 @@ class FakeWayland(unittest.TestCase):
         r = apps.focus_window(id=ws[0]["id"])
         self.assertEqual([w["focused"] for w in apps.list_windows()], [True, False, False])
         self.assertEqual(apps.focus_window("claude")["app_id"], "com.anthropic.Claude")  # query still works
+
+    def test_wlr_id_of_a_closed_twin_never_names_its_identical_replacement(self):
+        # review finding: twin 1 closes, an identical twin opens -- the same title/app-id order as before,
+        # so an id built from position + title would silently name the OTHER twin now
+        fc = self.twins("wlr", "sway", focus_follows=True)
+        a = apps.list_windows()
+        fc.replace_window(0, dict(self.TWINS[0], states=[]))
+        time.sleep(0.1)                                     # the fake sends the events from its thread
+        b = apps.list_windows()
+        self.assertEqual([w["title"] for w in b], [w["title"] for w in a[1:]] + [a[0]["title"]])
+        self.assertEqual(b[0]["id"], a[1]["id"])            # the surviving twin keeps its id
+        self.assertNotIn(a[0]["id"], [w["id"] for w in b])  # the closed one's id is gone ...
+        self.assertNotIn(b[2]["id"], [w["id"] for w in a])  # ... and the newcomer did not inherit it
+        with self.assertRaises(apps.AppError) as cm:
+            apps.focus_window(id=a[0]["id"])
+        self.assertIn("no open window has id", str(cm.exception))
+        self.assertEqual(fc.wlr_requests, [])
+        r = apps.focus_window(id=b[2]["id"])
+        self.assertEqual((r["focused"], r["id"]), (True, b[2]["id"]))
+        self.assertEqual(fc.activated, [0xFF000003])        # the new toplevel's handle
+
+    def test_wlr_focus_confirmed_when_the_title_changes_on_focus(self):
+        fc = self.twins("wlr", "sway", focus_follows=True, retitle_on_focus="(1) To-do - Classroom - Google Chrome")
+        ws = apps.list_windows()
+        r = apps.focus_window(id=ws[1]["id"])
+        self.assertEqual((r["focused"], r["id"], r["title"]),
+                         (True, ws[1]["id"], "(1) To-do - Classroom - Google Chrome"))
+        after = apps.list_windows()
+        self.assertEqual(after[1]["id"], ws[1]["id"])       # a title change keeps the id
+        self.assertTrue(after[1]["focused"])
 
     def test_unreachable_compositor(self):
         with mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "/nonexistent/wl", "STEELHAND_SESSION_TYPE": "wayland"}):

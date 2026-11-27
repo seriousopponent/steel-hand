@@ -380,6 +380,15 @@ class CursorLocator:
                 return False
             self.w.read(left)
 
+    def output_count(self) -> int | None:
+        """wl_output globals advertised right now (the compositor adds/removes one per enabled monitor):
+        a cheap hot-plug signal (~one roundtrip).  None if the roundtrip did not complete in time."""
+        with self.lock:
+            cb = self.w.sync()
+            if not self._pump_until(cb, time.monotonic() + self.timeout):
+                return None
+            return len(self.outs)
+
     # -- the query
     def query(self):
         d = self.query_detail()

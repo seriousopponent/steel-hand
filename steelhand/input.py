@@ -133,6 +133,9 @@ _REL_STEP_S = 0.012        # between those steps
 _REL_MAX_STEPS = 40
 _LAND_TOL_PX = 8.0         # landing check (screenshot px; the cursor query is exact to 1 buffer px)
 _AUTO_RETRY_S = 60.0       # after a failed automatic calibration, refuse this long before retrying
+_LAYOUT_TTL_S = 2.0        # monitor layout re-read at most this often without a change signal
+_LAYOUT_SINGLE_TTL_S = 30.0   # ... on one monitor while a cheap change signal (DRM / wl_output) is watched
+_LAYOUT_BUDGET_S = 2.5     # a pointer action waits at most this long for the monitor query
 MAX_PASTE_FALLBACKS = 20   # clipboard-paste fallbacks per type_text call (each costs ~1 s)
 
 _MOD_KEYS = {"shift": _km.KEY["leftshift"], "ctrl": _km.KEY["leftctrl"],
@@ -195,6 +198,23 @@ def _norm(v, name) -> float:
     if f < -0.001 or f > 1.001:
         raise InputError(f"{name}={f} is outside the normalized range 0..1")
     return min(1.0, max(0.0, f))
+
+
+def release_text(info, where=None) -> str:
+    """One sentence on how a held button was let go after a failed drag (cancel_held_buttons' info).
+    ``where(p)`` formats a normalized point (default: normalized coordinates)."""
+    if not info:
+        return ""
+    p = info.get("released_at")
+    at = (where(p) if where else f"normalized ({p[0]:.4f}, {p[1]:.4f})") if p else "an unknown position"
+    if info.get("stopped"):
+        return f"The mouse button was released where the pointer was, at {at} (kill switch: no key, no motion)."
+    if info.get("at_start"):
+        return (("Escape was pressed to cancel the drag, then the" if info.get("escape") else "The")
+                + f" pointer was moved back to where the button went down and the button was released there, at {at}.")
+    return (("Escape was pressed to cancel the drag, but the" if info.get("escape") else "The")
+            + " pointer could not be moved back to where the button went down, so the button was released where "
+            f"the pointer was, at {at}: something may have been dropped there.")
 
 
 def capslock_on() -> bool | None:
@@ -444,6 +464,10 @@ class InputController:
         self._cal_resolver = None
         self._cal = None
         self._cal_override = None     # a Calibration to use instead of the stored one (calibrate)
+        self._calibrated_now = False  # this pointer op ran an automatic calibration (pointer moved)
+        self._last_layout_n = 0       # monitor count of the last layout that could be read
+        self._down_at = None          # where the first held button went down (drag cancel)
+        self._down_mon: str | None = None
         self._rel = None              # relative mouse (edge crossings, active-output compositors)
         self._active_out: str | None = None   # monitor the absolute device maps onto right now
         self._active_provider = None  # tests: fn() -> (monitor name, (nx, ny)) | None
@@ -582,8 +606,8 @@ class InputController:
             return d["norm"]
         return None
 
-    def _locator_detail(self):
-        """CursorLocator.query_detail() (Wayland), or None.  Never raises."""
+    def _get_locator(self):
+        """The Wayland CursorLocator, or None where it is not supported.  Never raises."""
         if self._locator is None:
             if self._locator_err is not None:
                 return None
@@ -595,17 +619,44 @@ class InputController:
                 self._pos_stats["error"] = ("Wayland cursor query unavailable: "
                                             + self._locator_err)
                 return None
+        return self._locator
+
+    def _drop_locator(self, why: str):
+        self._pos_stats["error"] = why
+        try:
+            self._locator.close()
+        except Exception:  # noqa: BLE001
+            pass
+        self._locator = None
+
+    def _locator_detail(self):
+        """CursorLocator.query_detail() (Wayland), or None.  Never raises."""
+        if self._get_locator() is None:
+            return None
         self._pos_stats["method"] = "ext-image-copy-capture cursor session"
         try:
             return self._locator.query_detail()
         except Exception as e:  # noqa: BLE001 - connection lost: retry with a new one later
-            self._pos_stats["error"] = f"cursor query failed: {e}"
-            try:
-                self._locator.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._locator = None
+            self._drop_locator(f"cursor query failed: {e}")
             return None
+
+    def _locator_outputs(self) -> int | None:
+        """Number of wl_output globals the compositor advertises right now (one per enabled monitor),
+        through the cursor locator's connection; None where that is not available.  Never raises."""
+        if (self._pos_provider is not _AUTO or not pointer_query_enabled()
+                or _km.session_type() != "wayland"):
+            return None
+        if not self._lock.acquire(blocking=False):  # (diagnostics from another thread mid-action)
+            return None
+        try:
+            if self._get_locator() is None:
+                return None
+            return self._locator.output_count()
+        except Exception as e:  # noqa: BLE001
+            self._drop_locator(f"output count failed: {e}")
+            return None
+        finally:
+            self._lock.release()
 
     def _detail_on_cal(self, d):
         """Locator detail -> (calibrated monitor name, screenshot-normalized position) or None."""
@@ -684,7 +735,15 @@ class InputController:
                     self._ensure_backend()
                 except InputError:
                     pass
-                p = self._query_position(force=True)
+                # map the compositor's answer with the calibration stored for the CURRENT layout (the
+                # one of the last pointer action may be stale or missing); never calibrates
+                prev = self._cal
+                if self._pos_provider is _AUTO and _km.session_type() == "wayland":
+                    self._cal = self._stored_cal()
+                try:
+                    p = self._query_position(force=True)
+                finally:
+                    self._cal = prev
                 if p is not None:
                     self._set_pos(p)
             return self._pos
@@ -1181,27 +1240,76 @@ class InputController:
         return True
 
     # ------------------------------------------------------------ pointer --
-    def _calibration(self):
-        """Calibration for the current monitor layout (uinput only).
+    def _resolver(self, calibrate):
+        if self._cal_resolver is None:
+            self._cal_resolver = calibrate.Resolver(ttl=_LAYOUT_TTL_S, single_ttl=_LAYOUT_SINGLE_TTL_S,
+                                                    budget=_LAYOUT_BUDGET_S, signal_fn=self._layout_signal)
+        return self._cal_resolver
 
-        One monitor: None (identity is exact).  Several monitors and nothing stored for this
-        layout: calibrate automatically now (``_auto_calibrate``), or refuse with InputError --
-        never guess with the identity mapping there.  ``STEELHAND_NO_CALIBRATION=1`` forces the
-        identity mapping (explicit opt-out)."""
+    def _layout_signal(self):
+        """Cheap monitor hot-plug signal (compared between pointer actions; a change forces a re-read
+        of the layout): DRM connector status/enabled from sysfs plus the compositor's wl_output count.
+        None when neither can be read.  Never raises."""
+        from . import env
+        drm = env.drm_connectors()
+        outs = self._locator_outputs()
+        return None if drm is None and outs is None else (drm, outs)
+
+    def _monitor_hints(self) -> dict:
+        """Monitor counts known without the layout query: {source: count} (count >= 1 only)."""
+        from . import env
+        hints = {"the last layout that could be read": self._last_layout_n,
+                 "the compositor's wl_output list": self._locator_outputs() or 0,
+                 "the kernel's active display connectors": env.drm_active_count(env.drm_connectors())}
+        return {k: v for k, v in hints.items() if v}
+
+    def _layout_unknown(self, why: str):
+        """The monitor layout cannot be read right now.  Identity only where nothing says there is more
+        than one monitor (a single-monitor session with a failing query keeps working); else refuse."""
+        many = {k: v for k, v in self._monitor_hints().items() if v > 1}
+        if not many:
+            return None
+        raise InputError("Refused: the monitor layout cannot be read right now (" + str(why)[:300] + "), but "
+                         + "; ".join(f"{k} has {v} monitors" for k, v in many.items())
+                         + ". With several monitors an unchecked mapping can land a whole monitor away from "
+                         "the aimed point, so nothing was sent. Retry in a moment; keyboard actions and "
+                         "screenshots keep working.")
+
+    def _stored_cal(self):
+        """The stored calibration for the current layout, or None.  Never calibrates, never raises."""
         if self._backend != "uinput" or os.environ.get("STEELHAND_NO_CALIBRATION") == "1":
             return None
         if self._cal_override is not None:
             return self._cal_override
         try:
             from . import calibrate
+            return self._resolver(calibrate).state()["cal"]
         except Exception:  # noqa: BLE001
             return None
-        if self._cal_resolver is None:
-            self._cal_resolver = calibrate.Resolver()
-        try:
-            st = self._cal_resolver.state()
-        except Exception:  # noqa: BLE001 - a broken file must not break input
+
+    def _calibration(self):
+        """Calibration for the current monitor layout (uinput only).
+
+        One monitor: None (identity is exact).  Several monitors and nothing stored for this
+        layout: calibrate automatically now (``_auto_calibrate``), or refuse with InputError --
+        never guess with the identity mapping there.  Layout unreadable right now: identity only
+        when nothing says there are several monitors (``_layout_unknown``).
+        ``STEELHAND_NO_CALIBRATION=1`` forces the identity mapping (explicit opt-out)."""
+        if self._backend != "uinput" or os.environ.get("STEELHAND_NO_CALIBRATION") == "1":
             return None
+        if self._cal_override is not None:
+            return self._cal_override
+        try:
+            from . import calibrate
+        except Exception as e:  # noqa: BLE001
+            return self._layout_unknown(f"steelhand.calibrate cannot be loaded: {type(e).__name__}: {e}")
+        try:
+            st = self._resolver(calibrate).state()
+        except Exception as e:  # noqa: BLE001 - a broken file must not break input
+            return self._layout_unknown(f"the calibration lookup failed: {type(e).__name__}: {e}")
+        if st["fingerprint"] is None:
+            return self._layout_unknown(st["status"])
+        self._last_layout_n = st["monitors"]
         if st["cal"] is not None or st["monitors"] <= 1:
             return st["cal"]
         return self._auto_calibrate(calibrate, st)
@@ -1223,8 +1331,16 @@ class InputController:
                 raise InputError(base + f"Automatic calibration failed {int(time.monotonic() - fail[0])} s "
                                  f"ago: {fail[1]} " + how)
         recent_failure(fp)
-        while not _AUTO_LOCK.acquire(timeout=0.05):      # single flight within this process
-            self._poll_abort(force=True)
+        if self._buttons_down or self._keys_down:
+            # the calibration moves the pointer: with a button held that is a drag, with a key held
+            # (e.g. ctrl) every motion goes to the app with that modifier
+            raise InputError(base + "A mouse button or key is still held (left_mouse_down / key_down), and the "
+                             "automatic calibration moves the pointer, which would turn into a drag; release it "
+                             "first (left_mouse_up / key_up), then retry.")
+        if not _AUTO_LOCK.acquire(blocking=False):
+            self._calibrated_now = True                  # another controller's calibration moves the pointer
+            while not _AUTO_LOCK.acquire(timeout=0.05):  # single flight within this process
+                self._poll_abort(force=True)
         try:
             self._cal_resolver.invalidate()
             st = self._cal_resolver.state()                # another thread may have done it
@@ -1236,12 +1352,15 @@ class InputController:
             _AUTO_LAST.update(started=time.strftime("%Y-%m-%dT%H:%M:%S%z"), fingerprint=fp,
                               monitors=st["names"])
             t0 = time.monotonic()
+            res = {}
             try:
                 # the child process takes the inter-process lock; the kill switch kills it
                 res = calibrate.run_child(path=self._cal_resolver.path,
                                           poll=lambda: self._poll_abort(force=True))
             finally:
                 self._pos, self._pos_t = None, -1e9        # the pointer moved meanwhile
+                if not res.get("already"):               # "already": stored meanwhile, nothing moved
+                    self._calibrated_now = True
                 _AUTO_LAST["seconds"] = round(time.monotonic() - t0, 2)
             _AUTO_LAST.update(error=res.get("error"), written=res.get("written"),
                               already=res.get("already"), model=res.get("model"),
@@ -1286,11 +1405,22 @@ class InputController:
         self._emit(dev, [(_ui.EV_ABS, _ui.ABS_X, ax), (_ui.EV_ABS, _ui.ABS_Y, ay)])
         self._last_abs = (ax, ay)
 
-    def _begin_pointer_op(self):
+    def _begin_pointer_op(self) -> bool:
+        """-> True when an automatic calibration moved the pointer just now (see _refuse_at_cursor)."""
         self._ensure_backend()
         self._cal = None
         self._active_out = None
+        self._calibrated_now = False
         self._cal = self._calibration()
+        return self._calibrated_now
+
+    def _refuse_at_cursor(self, what: str):
+        """After an automatic calibration the pointer is wherever the calibration left it: an action
+        meant for "the current position" would happen somewhere the caller never saw."""
+        if self._calibrated_now:
+            raise InputError(f"refused: the pointer calibration for this monitor layout ran just now and moved "
+                             f"the pointer, so the current pointer position is not where it was; nothing was "
+                             f"{what}. Take a screenshot and retry with a coordinate.")
 
     def _per_output(self) -> bool:
         return self._cal is not None and self._cal.model == "active_output"
@@ -1298,7 +1428,8 @@ class InputController:
     def _rel_pointer(self):
         if self._rel is None:
             try:
-                self._rel = _ui.create_rel_pointer(settle=_CREATE_SETTLE)
+                # the compositor pick-up wait can take ~2 s: the kill switch is polled meanwhile
+                self._rel = _ui.create_rel_pointer(settle=_CREATE_SETTLE, poll=self._poll_abort)
             except OSError as e:
                 raise InputError(f"cannot create the virtual relative mouse: {e.strerror or e}") from e
         return self._rel
@@ -1650,7 +1781,16 @@ class InputController:
     def _btn(self, code: int, down: bool):
         dev = self._pointer()
         if down:
-            self._emit(dev, [(_ui.EV_KEY, code, 1)])
+            if not self._buttons_down:
+                self._down_at, self._down_mon = self._pos, self._active_out
+            try:
+                self._emit(dev, [(_ui.EV_KEY, code, 1)])
+            except InputError:
+                try:                                    # it may have been half-delivered
+                    dev.emit([(_ui.EV_KEY, code, 0)])
+                except OSError:
+                    pass
+                raise
             self._buttons_down.add(code)
         else:
             try:
@@ -1670,9 +1810,71 @@ class InputController:
         code = self._button_code(button)
         with self._op("button_down"):
             self._begin_pointer_op()
+            self._refuse_at_cursor("pressed")
             self._refuse_forbidden(self._current_for_press(), "pointer position")
+            if self._per_output() and len(self._cal.reachable_monitors()) > 1:
+                self._rel_pointer()     # ready BEFORE pressing: a later held move may cross monitors
             self._separate(code)
             self._btn(code, True)
+
+    # ------------------------------------------------ failed drags: cancel, then release --
+    def _return_to_down(self) -> bool:
+        """Jump back to where the held button went down, when the mapping allows it (on an active-output
+        compositor only while the pointer is still on that monitor).  Never raises."""
+        p = self._down_at
+        if p is None or self._abort_hit():
+            return False
+        try:
+            if self._per_output():
+                det = self._active_detail()
+                if det is None or det[0] != self._down_mon:
+                    return False                # back would need an edge crossing: not with a button held
+                self._move_abs(*self._abs_from_norm(*p, mon=det[0]))
+            else:
+                self._move_abs(*self._abs_from_norm(*p))
+            self._set_pos(p)
+            self._raw_sleep(_MOVE_SETTLE)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def cancel_held_buttons(self) -> dict | None:
+        """After a failed action with a mouse button still held (a drag that could not be finished): try
+        to cancel the drag -- Escape (toolkits cancel drag-and-drop on it), then back to where the button
+        went down -- and release every button, always, even when a step fails.  With the kill switch
+        engaged: release only (no key, no motion).  Not gated by the kill switch, never raises.
+        -> {"released_at": (nx, ny) | None, "at_start", "escape", "stopped"}, or None if nothing was held."""
+        with self._lock:
+            if not self._buttons_down:
+                return None
+            info = {"released_at": None, "at_start": False, "escape": False, "stopped": self._abort_hit()}
+            try:
+                if not info["stopped"]:
+                    try:
+                        self._tap_codes([_km.KEY["esc"]])
+                        info["escape"] = True
+                    except Exception:  # noqa: BLE001
+                        pass
+                    info["at_start"] = self._return_to_down()
+            finally:
+                for b in list(self._buttons_down):
+                    try:
+                        self._btn(b, False)
+                    except Exception:  # noqa: BLE001 - _btn forgets it anyway
+                        pass
+            p = self._down_at if info["at_start"] else None
+            if p is None:
+                try:
+                    p = self._query_position(force=True) or self._pos
+                except Exception:  # noqa: BLE001
+                    p = self._pos
+            info["released_at"] = tuple(p) if p is not None else None
+            return info
+
+    def _drag_failed(self, e: BaseException, info) -> InputError:
+        err = InputError(f"{e} {release_text(info)}".strip())
+        err.release, err.reason = info, str(e)      # (the server words the release in screenshot pixels)
+        return err
 
     def button_up(self, button: str = "left") -> None:
         """Release a button.  Deliberately NOT gated by the kill switch: releasing what is held
@@ -1704,7 +1906,10 @@ class InputController:
         return codes
 
     def click(self, nx: float, ny: float, button: str = "left", count: int = 1,
-              modifiers: list[str] | None = None, *, instant: bool = False) -> None:
+              modifiers: list[str] | None = None, *, instant: bool = False,
+              at_cursor: bool = False) -> None:
+        """``at_cursor``: (nx, ny) is the pointer position the caller read, not an aimed target (refused
+        when an automatic calibration moves the pointer first)."""
         code = self._button_code(button)
         try:
             count = int(count)
@@ -1715,7 +1920,8 @@ class InputController:
         mods = self._hold_mods(modifiers)
         nx, ny = _norm(nx, "nx"), _norm(ny, "ny")
         with self._op("click"):
-            self._begin_pointer_op()
+            if self._begin_pointer_op() and at_cursor:
+                self._refuse_at_cursor("clicked")
             self._refuse_forbidden((nx, ny), "click target")
             self._glide(nx, ny, instant)    # raises before any press if unreachable
             self._sleep(_MOVE_SETTLE)
@@ -1742,7 +1948,10 @@ class InputController:
                     self._release(c)
 
     def drag(self, nx1: float, ny1: float, nx2: float, ny2: float, button: str = "left",
-             duration: float = 0.5, *, instant: bool = False) -> None:
+             duration: float = 0.5, *, instant: bool = False, at_cursor: bool = False) -> None:
+        """``at_cursor``: (nx1, ny1) is the pointer position the caller read (see click).  When the drag
+        fails with the button held, it is cancelled (Escape, back to the start) before the release, and
+        the error says where the button was released (``err.release``)."""
         code = self._button_code(button)
         nx1, ny1, nx2, ny2 = (_norm(v, n) for v, n in
                               ((nx1, "nx1"), (ny1, "ny1"), (nx2, "nx2"), (ny2, "ny2")))
@@ -1751,7 +1960,8 @@ class InputController:
         except (TypeError, ValueError):
             raise InputError("drag(): duration must be a number") from None
         with self._op("drag"):
-            self._begin_pointer_op()
+            if self._begin_pointer_op() and at_cursor:
+                self._refuse_at_cursor("dragged")
             self._refuse_forbidden((nx1, ny1), "drag start")
             self._refuse_forbidden((nx2, ny2), "drop point")
             if self._per_output():
@@ -1772,8 +1982,8 @@ class InputController:
             self._glide(nx1, ny1, instant)
             self._sleep(0.06)                   # dwell before press
             self._separate(code)
-            try:
-                self._btn(code, True)
+
+            def held():
                 self._sleep(0.08)
                 dt = duration / steps
                 for (ax, ay), p in path:
@@ -1783,8 +1993,21 @@ class InputController:
                 self._move_abs(*end_abs)
                 self._set_pos((nx2, ny2))
                 self._sleep(0.1)                # dwell before release
-            finally:
-                self._pos_t = self._clock()
+            self._held_drag(code, held)
+
+    def _held_drag(self, code: int, held):
+        """Press, run held(), release.  A failure with the button down (other than the kill switch) cancels
+        the drag before the release (cancel_held_buttons); the button is never left held."""
+        self._btn(code, True)
+        try:
+            held()
+        except InputAborted:
+            raise                               # finally: release only, no key, no motion
+        except Exception as e:  # noqa: BLE001
+            raise self._drag_failed(e, self.cancel_held_buttons()) from None
+        finally:
+            self._pos_t = self._clock()
+            if code in self._buttons_down:
                 self._btn(code, False)
 
     def _drag_po(self, nx1, ny1, nx2, ny2, code, duration, instant):
@@ -1798,21 +2021,22 @@ class InputController:
             raise InputError("refused: the drag path crosses Steel Hand's on-screen Stop button and "
                              "cannot be routed around it; drag along another path (e.g. in two moves "
                              "with left_mouse_down/up)")
-        self._po_plan((nx1, ny1), m1, (nx2, ny2), held=True)
+        _pts, hops, _target = self._po_plan((nx1, ny1), m1, (nx2, ny2), held=True)
+        if hops:
+            self._rel_pointer()             # created (compositor pick-up wait) BEFORE the button goes down
         self._glide(nx1, ny1, instant)
         self._sleep(0.06)                   # dwell before press
         self._separate(code)
-        try:
-            self._btn(code, True)
+
+        def held():
             self._sleep(0.08)
             self._glide_po(nx2, ny2, False, True, duration=duration)
             self._sleep(0.1)                # dwell before release
-        finally:
-            self._pos_t = self._clock()
-            self._btn(code, False)
+        self._held_drag(code, held)
 
     def scroll(self, nx: float, ny: float, dx: float = 0, dy: float = 0, *,
-               instant: bool = False) -> None:
+               instant: bool = False, at_cursor: bool = False) -> None:
+        """``at_cursor``: see click."""
         try:
             dx, dy = float(dx or 0), float(dy or 0)
         except (TypeError, ValueError):
@@ -1821,7 +2045,8 @@ class InputController:
             raise InputError("scroll(): dx/dy must be finite and within +-200 notches")
         nx, ny = _norm(nx, "nx"), _norm(ny, "ny")
         with self._op("scroll"):
-            self._begin_pointer_op()
+            if self._begin_pointer_op() and at_cursor:
+                self._refuse_at_cursor("scrolled")
             dev = self._pointer()
             hires = getattr(dev, "supports_hires", True)
             # evdev: REL_WHEEL > 0 is "up", REL_HWHEEL > 0 is "right"

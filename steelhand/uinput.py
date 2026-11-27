@@ -212,6 +212,18 @@ def check_access() -> tuple[bool, str]:
     return True, ""
 
 
+def _nap(seconds: float, poll=None) -> None:
+    """Sleep in short slices, calling ``poll()`` (which may raise) before each."""
+    end = time.monotonic() + seconds
+    while True:
+        if poll is not None:
+            poll()
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        time.sleep(min(0.01, left))
+
+
 class _DirOpenWatch:
     """inotify IN_OPEN watch on a directory, filtered to one entry name.
 
@@ -265,7 +277,9 @@ class UInputDevice:
     """One virtual evdev device."""
 
     def __init__(self, name: str, *, keys=(), rels=(), abs_axes=(), leds=(), product=0x0001,
-                 settle: float = 0.0):
+                 settle: float = 0.0, poll=None):
+        """``poll()``: called every ~10 ms during the pick-up wait and may raise (kill switch): the
+        device is then destroyed again and the exception propagates."""
         path = find_uinput()
         if path is None:
             raise UInputError(errno.ENOENT, check_access()[1])
@@ -315,8 +329,12 @@ class UInputDevice:
             os.close(self.fd)
             raise UInputError(e.errno, f"uinput setup of '{name}' failed: {e.strerror} "
                               "(kernel too old for UI_DEV_SETUP? needs Linux >= 4.5)") from e
-        self._discover_node()
-        self._wait_ready(settle)
+        try:
+            self._discover_node()
+            self._wait_ready(settle, poll)
+        except BaseException:
+            self.close()
+            raise
 
     # -- device discovery / settle ------------------------------------------
     def _discover_node(self):
@@ -336,7 +354,7 @@ class UInputDevice:
                 pass
             time.sleep(0.01)
 
-    def _wait_ready(self, settle: float):
+    def _wait_ready(self, settle: float, poll=None):
         """Wait until the compositor (libinput) has picked the device up.
 
         1. wait for udev to finish processing the node (/run/udev/data entry);
@@ -355,7 +373,7 @@ class UInputDevice:
         t0 = time.monotonic()
         if not self.event_node:
             if settle > 0:
-                time.sleep(settle)
+                _nap(settle, poll)
                 self.ready_method = "sleep"
             return
         node = os.path.basename(self.event_node)
@@ -366,7 +384,7 @@ class UInputDevice:
                     majmin = f.read().strip()
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline and not os.path.exists(f"/run/udev/data/c{majmin}"):
-                    time.sleep(0.01)
+                    _nap(0.01, poll)
             except OSError:
                 pass
             if settle <= 0:
@@ -375,10 +393,12 @@ class UInputDevice:
             deadline = t0 + max(settle * 3, 2.0)
             opened_at = None
             while time.monotonic() < deadline:
+                if poll is not None:
+                    poll()
                 if consumers and any(_pid_has_open(pid, self.event_node) for pid in consumers):
                     self.ready_after = time.monotonic() - t0
                     self.ready_method, self.picked_up = "proc", True
-                    time.sleep(READY_GRACE)
+                    _nap(READY_GRACE, poll)
                     return
                 if ino is not None and opened_at is None:
                     if ino.poll(0.01):
@@ -397,7 +417,7 @@ class UInputDevice:
                 self.ready_method, self.picked_up = "inotify", True
                 return
             if ino is None and not consumers:
-                time.sleep(settle)
+                _nap(settle, poll)
                 self.ready_method = "sleep"
                 return
             # waited long enough and never saw the node opened
@@ -520,7 +540,7 @@ def create_pointer(settle: float = 0.6) -> UInputDevice:
     )
 
 
-def create_rel_pointer(settle: float = 0.6) -> UInputDevice:
+def create_rel_pointer(settle: float = 0.6, poll=None) -> UInputDevice:
     """RELATIVE mouse (REL_X/REL_Y).  Used only for short hops across the edge between two
     monitors: compositors that map the absolute pointer onto the monitor the pointer is on
     (cosmic-comp: ``seat.active_output()``) switch that monitor only on relative motion.  The
@@ -531,6 +551,7 @@ def create_rel_pointer(settle: float = 0.6) -> UInputDevice:
         rels=(REL_X, REL_Y),
         product=0x0003,
         settle=settle,
+        poll=poll,
     )
 
 

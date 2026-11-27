@@ -486,19 +486,46 @@ def save(data: dict, path: str = CALIBRATION_FILE) -> None:
     os.replace(tmp, path)
 
 
-def entry_for(store: dict | None, fp: str | None, backend: str = "uinput") -> dict | None:
-    """Pick the stored calibration matching the layout fingerprint and backend.
+def same_layout(entry_mons, mons, tol_px: float = 2.0, tol_scale: float = 0.01) -> bool:
+    """A stored entry's monitors describe the same physical layout as ``mons`` (env.monitors() form):
+    the same connector names, every pixel rect within ``tol_px`` and every scale within ``tol_scale``.
+    The tools behind env.monitors() (cosmic-randr / wlr-randr / xdg-output ...) can round a mixed-scale
+    layout 1 px apart; that must not look like another layout (and trigger a recalibration)."""
+    try:
+        a = {str(m["name"]): m for m in entry_mons or ()}
+        b = {str(m["name"]): m for m in mons or ()}
+        if not b or len(a) != len(entry_mons) or len(b) != len(mons) or set(a) != set(b):
+            return False
+        for n, e in a.items():
+            m = b[n]
+            cur = (float(m["x"]), float(m["y"]), float(m["width"]), float(m["height"]))
+            if any(abs(p - c) > tol_px for p, c in zip(_rect(e["pixel"]), cur)):
+                return False
+            if abs(float(e.get("scale") or 1) - float(m.get("scale") or 1)) > tol_scale:
+                return False
+        return True
+    except (KeyError, TypeError, ValueError, CalibrationError):
+        return False
+
+
+def entry_for(store: dict | None, fp: str | None, backend: str = "uinput", monitors=None) -> dict | None:
+    """Pick the stored calibration matching the layout fingerprint and backend (else, with ``monitors``,
+    one whose monitors are the same layout within rounding: same_layout).
 
     Multi-monitor entries written before format 2 are ignored: they hold one map measured while
     the pointer happened to be on one monitor, which is wrong on compositors that map the device
     onto the monitor the pointer is on (COSMIC).  Single-monitor entries of any version stay valid."""
     if not store or not fp:
         return None
-    for e in store.get("layouts", []):
-        if e.get("fingerprint") == fp and e.get("backend", "uinput") == backend:
-            if len(e.get("monitors") or []) > 1 and int(e.get("version", 1) or 1) < 2:
-                continue
+    usable = [e for e in store.get("layouts", []) if e.get("backend", "uinput") == backend
+              and not (len(e.get("monitors") or []) > 1 and int(e.get("version", 1) or 1) < 2)]
+    for e in usable:
+        if e.get("fingerprint") == fp:
             return e
+    if monitors:
+        for e in reversed(usable):                       # newest first
+            if same_layout(e.get("monitors"), monitors):
+                return e
     return None
 
 
@@ -513,22 +540,40 @@ def merge(store: dict | None, entry: dict, keep: int = 8) -> dict:
     return store
 
 
+_NOSIG = object()
+
+
 class Resolver:
     """Runtime lookup with caching (file mtime + layout fingerprint re-checked every ``ttl`` s, so
-    a monitor plugged in or out while the server runs is noticed within ``ttl``)."""
+    a monitor plugged in or out while the server runs is noticed within ``ttl``).
+
+    ``signal_fn()`` (optional, cheap, never raising): a hot-plug signal (e.g. DRM connector states);
+    when it changes the layout is re-read at once, and while it is available a single-monitor layout is
+    re-read only every ``single_ttl`` s.  ``monitors_fn`` runs in a helper thread and a lookup waits at
+    most ``budget`` s for it: a slower answer leaves the layout unknown for that lookup and is used by
+    the next one.  A failing query is retried with a growing interval (up to 20 s; a signal change at once)."""
 
     def __init__(self, path: str | None = None, ttl: float = 2.0, monitors_fn=None,
-                 backend: str = "uinput"):
+                 backend: str = "uinput", signal_fn=None, single_ttl: float | None = None,
+                 budget: float = 10.0):
         self.path, self.ttl, self.backend = path or default_path(), ttl, backend
+        self.single_ttl = ttl if single_ttl is None else single_ttl
+        self.budget = budget
         self._monitors_fn = monitors_fn or current_monitors
+        self._signal_fn = signal_fn
+        self._sig = _NOSIG
+        self._pending = None          # (thread, box) of a monitor query that has not answered yet
+        self._fails = 0               # consecutive failed/unanswered queries
         self._mtime = None
         self._store = None
         self._fp = None
         self._fp_at = -1e18
         self._mons: list = []
+        self._last_mons: list = []    # last layout that could be read
         self._cal: Calibration | None = None
         self._why = ""
         self._lock = threading.Lock()
+        self._clock = time.monotonic      # injectable (tests)
 
     def invalidate(self) -> None:
         with self._lock:
@@ -538,8 +583,45 @@ class Resolver:
         with self._lock:
             return self._get()
 
+    def _due(self, now: float) -> bool:
+        sig = _NOSIG
+        if self._signal_fn is not None:
+            try:
+                sig = self._signal_fn()
+            except Exception:  # noqa: BLE001
+                sig = None
+        if sig != self._sig:
+            self._sig = sig
+            return True
+        ttl = self.ttl
+        if self._fp is None and self._fails:
+            ttl = min(20.0, max(ttl, 0.5) * 2 ** min(self._fails - 1, 6)) if ttl > 0 else 0
+        elif sig is not None and sig is not _NOSIG and len(self._mons) == 1:
+            ttl = max(ttl, self.single_ttl)
+        return now - self._fp_at > ttl
+
+    def _query(self):
+        """monitors_fn() bounded by ``budget``: -> list, or None while it has not answered."""
+        if self._pending is None:
+            box: dict = {}
+
+            def run():
+                try:
+                    box["r"] = list(self._monitors_fn() or [])
+                except Exception:  # noqa: BLE001
+                    box["r"] = []
+            t = threading.Thread(target=run, name="steelhand-monitors", daemon=True)
+            self._pending = (t, box)
+            t.start()
+            t.join(self.budget)
+        t, box = self._pending
+        if "r" not in box:
+            return None
+        self._pending = None
+        return box["r"]
+
     def _get(self) -> Calibration | None:
-        now = time.monotonic()
+        now = self._clock()
         try:
             mt = os.stat(self.path).st_mtime_ns
         except OSError:
@@ -547,12 +629,20 @@ class Resolver:
         changed = mt != self._mtime
         if changed:
             self._store, self._mtime = (load(self.path) if mt is not None else None), mt
-        if changed or now - self._fp_at > self.ttl:
-            self._mons = self._monitors_fn() or []
-            self._fp, self._fp_at = fingerprint(self._mons), now
-            e = entry_for(self._store, self._fp, self.backend)
+        if changed or self._pending is not None or self._due(now):
+            mons = self._query()
+            self._mons = mons or []
+            self._fp, self._fp_at = fingerprint(self._mons), self._clock()
+            if self._mons:
+                self._last_mons, self._fails = list(self._mons), 0
+            else:
+                self._fails += 1
+            e = entry_for(self._store, self._fp, self.backend, self._mons)
             self._cal = None
-            if self._fp is None:
+            if mons is None:
+                self._why = (f"monitor layout unknown (steelhand.env.monitors() has not answered within "
+                             f"{self.budget:g} s): not applied")
+            elif self._fp is None:
                 self._why = "monitor layout unknown (steelhand.env.monitors() failed): not applied"
             elif e is None:
                 if mt is None:
@@ -572,7 +662,8 @@ class Resolver:
         with self._lock:
             cal = self._get()
             return {"cal": cal, "fingerprint": self._fp, "monitors": len(self._mons),
-                    "names": [str(m.get("name", "?")) for m in self._mons], "status": self._why}
+                    "names": [str(m.get("name", "?")) for m in self._mons], "status": self._why,
+                    "last_known_monitors": len(self._last_mons)}
 
     def info(self) -> dict:
         st = self.state()
@@ -607,8 +698,12 @@ class Resolver:
                             "refused until `python3 -m steelhand.calibrate` is run")
         elif st["monitors"] == 1:
             d["summary"] = "single monitor: no calibration needed (identity mapping)"
+        elif st["last_known_monitors"] > 1:
+            d["summary"] = (f"monitor layout unknown right now (last known: {st['last_known_monitors']} "
+                            "monitors): pointer actions are refused until it can be read again")
         else:
-            d["summary"] = "monitor layout unknown: identity mapping"
+            d["summary"] = ("monitor layout unknown: identity mapping, unless the compositor or the kernel "
+                            "report several monitors (then pointer actions are refused)")
         return d
 
 
@@ -795,7 +890,7 @@ def run(points: int = 5, timeout: float = 10.0, write: bool = True, path: str | 
         if if_needed:
             pix = current_monitors()
             fp = fingerprint(pix)
-            e = entry_for(load(path), fp)
+            e = entry_for(load(path), fp, monitors=pix)
             if e is not None:
                 try:
                     c = Calibration(e)
@@ -819,7 +914,8 @@ def _run(points, timeout, write, path, stopped, auto, verify) -> dict:
 
     if not Gtk.init_check(sys.argv[:1])[0]:
         raise CalibrationError("cannot initialise GTK (no display?)")
-    ctl = InputController(backend="uinput", abort_check=stopped)
+    halt = threading.Event()      # set when the main loop gave up on a worker: it must stop moving
+    ctl = InputController(backend="uinput", abort_check=lambda: stopped() or halt.is_set())
     ok, why = ctl.available()
     if not ok:
         raise CalibrationError(f"uinput is not available: {why}")
@@ -895,6 +991,8 @@ def _run(points, timeout, write, path, stopped, auto, verify) -> dict:
         pass
 
     def check():
+        if halt.is_set():
+            raise _Stop("stopped: the calibration ran out of time")
         if stopped():
             raise _Stop("stopped by the kill switch")
         if time.monotonic() - t_start > timeout:
@@ -1220,15 +1318,35 @@ def _run(points, timeout, write, path, stopped, auto, verify) -> dict:
             base["model"] = "global"
         return base
 
+    def stop_worker(t, wait: float = 6.0) -> bool:
+        """Make a worker stop before its results are read or the windows destroyed: halt (check() and
+        the controller's abort check raise in it), then wait for it.  -> True when it has stopped."""
+        halt.set()
+        t.join(wait)
+        if t.is_alive():
+            return False
+        halt.clear()
+        return True
+
     th = threading.Thread(target=worker, daemon=True)
-    GLib.timeout_add(int((timeout + 2) * 1000), loop.quit)   # hard stop, never hang
+    fired0 = {"v": False}
+
+    def hard_stop0():
+        fired0["v"] = True
+        loop.quit()
+        return False
+    src0 = GLib.timeout_add(int((timeout + 2) * 1000), hard_stop0)   # hard stop, never hang
     th.start()
     verify_res = None
     data = None
     build_err = None
     try:
         loop.run()
-        th.join(1.0)
+        if not fired0["v"]:
+            GLib.source_remove(src0)       # must not end the verification loop below
+        if not stop_worker(th):
+            state["error"] = state["error"] or ("the measurement did not stop in time after the hard "
+                                                "stop -- not stored")
         if not state["error"] and state["sets"]:
             try:
                 data = build()
@@ -1260,7 +1378,8 @@ def _run(points, timeout, write, path, stopped, auto, verify) -> dict:
             loop.run()
             if not fired["v"]:
                 GLib.source_remove(src)
-            th2.join(1.0)
+            if not stop_worker(th2):
+                box.pop("v", None)         # still moving: its (partial) result is not used
             verify_res = box.get("v") or {"ok": False, "error": box.get("err") or "verification did not finish"}
     finally:
         for w in windows:
@@ -1332,7 +1451,8 @@ def _run(points, timeout, write, path, stopped, auto, verify) -> dict:
         result["error"] = ("monitor layout fingerprint unavailable (steelhand.env.monitors() "
                            "failed); the calibration could never be matched at runtime -- not stored")
         return result
-    if fp != fingerprint(current_monitors()):
+    now_mons = current_monitors()
+    if fp != fingerprint(now_mons) and not same_layout(data["monitors"], now_mons):
         result["error"] = "the monitor layout changed during the calibration -- not stored"
         return result
     if write:
