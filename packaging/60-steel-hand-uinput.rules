@@ -1,0 +1,22 @@
+# Steel Hand: let the user of the active local seat create virtual input
+# devices through /dev/uinput (needed to move the pointer and type).
+#
+# TAG+="uaccess"  systemd-logind grants an ACL on the node to the user who is
+#                 logged in on the active local seat (console/graphical
+#                 session), and revokes it when they log out or switch user.
+#                 Remote (ssh) sessions get nothing.  Same mechanism the
+#                 Steam/Sunshine/joystick rules use.
+# static_node     applies the rule to the node created at boot by the kernel
+#                 for the not-yet-loaded uinput module (devtmpfs static node),
+#                 so access works even before the module is first loaded.
+# The file name sorts before 73-seat-late.rules, which is where uaccess tags
+# are turned into ACLs -- keep the "60-" prefix.
+#
+# Install (as root):
+#   sudo install -m 0644 60-steel-hand-uinput.rules /etc/udev/rules.d/
+#   sudo modprobe uinput
+#   echo uinput | sudo tee /etc/modules-load.d/steel-hand.conf   # load at boot
+#   sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=uinput
+# If /dev/uinput is still not writable, log out and back in.
+# Check:  getfacl /dev/uinput   (should list user:<you>:rw-)
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"

@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*.log
+*.orig
+*.rej
+.claude/
+# local captures, never part of the project
+x-posts/

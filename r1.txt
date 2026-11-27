@@ -1,0 +1,19 @@
+run 1 PASS 5.770171216
+run 2 PASS 5.611997039
+run 3 FAIL 21.064987997
+FAILED (failures=1)
+
+NESTED LIVE RESULTS:
+{
+ "gnome-shell": {
+  "clipboard": {
+   "client_set_active": false,
+   "server_read_of_client_text": "The clipboard is empty, holds non-text data, or clipboard access is unsupported here.",
+   "write": "Could not set the clipboard (no clipboard tool/session available).",
+   "write_is_error": true,
+   "client_read_of_server_text": null,
+   "server_read_back": "The clipboard is empty, holds non-text data, or clipboard access is unsupported here."
+  }
+ }
+}
+TOTAL pass=2 fail=1

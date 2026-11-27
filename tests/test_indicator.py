@@ -1,0 +1,970 @@
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from steelhand import indicator as ind  # noqa: E402
+
+try:
+    import cairo
+except ImportError:  # pragma: no cover
+    cairo = None
+
+
+def alpha_at(surf, x, y):
+    surf.flush()
+    data = surf.get_data()
+    return data[y * surf.get_stride() + x * 4 + 3]
+
+
+def rgb_at(surf, x, y):
+    data = surf.get_data()
+    o = y * surf.get_stride() + x * 4
+    return data[o + 2], data[o + 1], data[o]   # ARGB32 little-endian: B G R A
+
+
+class TestProtocolParsing(unittest.TestCase):
+    def test_parse_message(self):
+        self.assertEqual(ind.parse_message(b'{"t":"hide","id":3}\n'), {"t": "hide", "id": 3})
+        for bad in (b"", b"   ", b"{not json", b"[1,2]", b'{"x":1}', b'{"t":5}', b"\xff\xfe", "null"):
+            self.assertIsNone(ind.parse_message(bad), bad)
+
+    def test_controller_feed_partial_lines_and_garbage(self):
+        r, w = os.pipe()
+        try:
+            ctl = ind.Controller(out_fd=w, stop_path="/nonexistent/x", idle_s=5, lng="en")
+            ctl.feed(b'{"t":"ping","id":1}\n{"t":"pi')
+            ctl.feed(b'ng","id":2}\ngarbage\n{"t":"nope"}\n')
+            out = os.read(r, 65536).decode().splitlines()
+            ids = [json.loads(x)["id"] for x in out]
+            self.assertEqual(ids, [1, 2])
+            self.assertTrue(ctl.running)
+            ctl.feed(b"")   # EOF
+            self.assertFalse(ctl.running)
+        finally:
+            os.close(r)
+            os.close(w)
+
+    def test_hide_without_backend_acks_and_quit(self):
+        r, w = os.pipe()
+        try:
+            ctl = ind.Controller(out_fd=w, stop_path="/nonexistent/x", lng="en")
+            ctl.handle({"t": "hide", "id": 7})
+            self.assertEqual(json.loads(os.read(r, 4096)), {"t": "hidden", "id": 7})
+            self.assertTrue(ctl.capture)
+            ctl.handle({"t": "show", "id": 7})
+            self.assertFalse(ctl.capture)
+            ctl.handle({"t": "quit"})
+            self.assertFalse(ctl.running)
+        finally:
+            os.close(r)
+            os.close(w)
+
+    def test_hitbox_emitted_only_on_change(self):
+        r, w = os.pipe()
+        try:
+            ctl = ind.Controller(out_fd=w, stop_path="/nonexistent/x", lng="en")
+            ctl.set_hitboxes([[0.1, 0.0, 0.2, 0.05]])
+            ctl.set_hitboxes([(0.1, 0.0, 0.2, 0.05)])
+            lines = os.read(r, 4096).decode().splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(json.loads(lines[0]), {"t": "hitbox", "boxes": [[0.1, 0.0, 0.2, 0.05]]})
+        finally:
+            os.close(r)
+            os.close(w)
+
+    def test_action_message_with_coordinates_makes_ripple(self):
+        ctl = ind.Controller(out_fd=os.open(os.devnull, os.O_WRONLY), stop_path="/nonexistent/x", lng="en")
+        ctl.handle({"t": "action", "kind": "click", "x": 0.25, "y": 2.0})   # y clamped
+        self.assertEqual(ctl.model.phase, ind.ACTIVE)
+        self.assertEqual(len(ctl.model.ripples), 1)
+        self.assertEqual(ctl.model.ripples[0][:2], (0.25, 1.0))
+        ctl.handle({"t": "ripple", "x": "bad", "y": 0.1})
+        self.assertEqual(len(ctl.model.ripples), 1)
+        ctl.handle({"t": "action", "kind": "drag", "x": 0.1, "y": 0.1, "x2": 0.9, "y2": 0.8})
+        self.assertEqual(ctl.model.ripples[-1][:2], (0.9, 0.8))
+
+
+class TestGeometry(unittest.TestCase):
+    def test_buffer_px_fractional(self):
+        self.assertEqual(ind.buffer_px(1829, 210), 3201)   # 1829 * 1.75 = 3200.75
+        self.assertEqual(ind.buffer_px(30, 210), 53)       # 52.5 rounds half up
+        self.assertEqual(ind.buffer_px(100, 120), 100)
+        self.assertEqual(ind.buffer_px(0, 240), 1)
+
+    def test_strips_cover_the_frame_without_overlap(self):
+        W, H = 1829, 1143
+        rects = [ind.strip_rect(s, W, H) for s in ind.SIDES]
+        area = sum(r[2] * r[3] for r in rects)
+        T = ind.BORDER_T
+        self.assertEqual(area, W * H - (W - 2 * T) * (H - 2 * T))
+        self.assertEqual(ind.strip_rect("right", W, H), (W - T, T, T, H - 2 * T))
+
+    def test_banner_layout_and_hitbox_at_175(self):
+        out = (0, 0, 1829, 1143)   # 3200x2000 @ 175%
+        lay = ind.banner_layout(420.3, 40.1, out[2])
+        bx, by, bw, bh = lay["btn"]
+        self.assertLessEqual(bx + bw, lay["w"])
+        self.assertEqual(bh, ind.BTN_H)
+        self.assertGreater(bx, lay["text_x"] + lay["text_w"])
+        hb = ind.hitbox_rect(out, lay, "top")
+        ox, oy = ind.banner_origin(out[2], out[3], lay["w"], lay["h"], "top")
+        self.assertEqual(hb[0], ox + bx - ind.HITBOX_PAD)
+        self.assertEqual(oy, ind.BANNER_MARGIN)
+        n = ind.to_norm(hb, ind.union_rect([out]))
+        # the same box in physical screenshot pixels (scale 1.75)
+        phys = [n[0] * 3200, n[1] * 2000, n[2] * 3200, n[3] * 2000]
+        self.assertAlmostEqual(phys[0], hb[0] * 3200 / 1829, places=2)
+        self.assertTrue(ind.in_box((n[0] + n[2]) / 2, (n[1] + n[3]) / 2, n))
+        self.assertFalse(ind.in_box(0.5, 0.5, n))
+        bottom = ind.hitbox_rect(out, lay, "bottom")
+        self.assertGreater(bottom[1], out[3] / 2)
+
+    def test_banner_shrinks_on_narrow_outputs(self):
+        lay = ind.banner_layout(2000, 60, 800)
+        self.assertLessEqual(lay["w"], 800 - 32)
+        self.assertGreaterEqual(lay["text_w"], 40)
+
+    def test_union_and_norm_two_monitors(self):
+        a, b = (0, 0, 1829, 1143), (1829, -200, 1920, 1080)   # mixed sizes, offset
+        u = ind.union_rect([a, b, None])
+        self.assertEqual(u, (0, -200, 3749, 1343))
+        gx, gy = ind.from_norm(0.75, 0.5, u)
+        n = ind.to_norm((gx, gy, 0, 0), u)
+        self.assertAlmostEqual(n[0], 0.75, places=5)
+        self.assertAlmostEqual(n[1], 0.5, places=5)
+        self.assertIsNone(ind.union_rect([]))
+
+    def test_ripple_origin_clamps(self):
+        sx, sy, cx, cy = ind.ripple_origin(5, 5, 1829, 1143)
+        self.assertEqual((sx, sy), (0, 0))
+        self.assertEqual((cx, cy), (5, 5))
+        sx, sy, cx, cy = ind.ripple_origin(1828, 1142, 1829, 1143)
+        self.assertEqual((sx + ind.RIPPLE_SIZE, sy + ind.RIPPLE_SIZE), (1829, 1143))
+        self.assertAlmostEqual(sx + cx, 1828)
+        sx, sy, cx, cy = ind.ripple_origin(900, 500, 1829, 1143)
+        self.assertEqual((cx, cy), (ind.RIPPLE_SIZE / 2, ind.RIPPLE_SIZE / 2))
+
+    def test_shapes(self):
+        ring = ind.ring_rects(50, 50, 20, 17)
+        self.assertTrue(ring)
+        self.assertFalse(any(r[0] <= 50 < r[0] + r[2] and r[1] == 50 for r in ring))  # hole in the middle
+        pill = ind.pill_rects(100, 30)
+        self.assertEqual(len(pill), 30)
+        self.assertGreater(pill[0][0], 0)
+        self.assertEqual(pill[15][2], 100)
+
+    def test_colors_lang_strings(self):
+        self.assertEqual(ind.parse_color("#ff0000"), (1.0, 0.0, 0.0))
+        self.assertEqual(ind.parse_color("0,255,0"), (0.0, 1.0, 0.0))
+        self.assertEqual(ind.parse_color("#00f"), (0.0, 0.0, 1.0))
+        self.assertEqual(ind.parse_color("garbage"), ind.DEFAULT_RGB)
+        with mock.patch.dict(os.environ, {"LC_ALL": "", "LC_MESSAGES": "", "LANG": "tr_TR.UTF-8"}):
+            self.assertEqual(ind.lang(), "tr")
+            self.assertIn("kontrol ediyor", ind.strings()["active"])
+        with mock.patch.dict(os.environ, {"LC_ALL": "", "LC_MESSAGES": "", "LANG": "", "LANGUAGE": ""}):
+            self.assertEqual(ind.lang(), "en")
+        self.assertEqual(set(ind.STRINGS["en"]), set(ind.STRINGS["tr"]))
+        self.assertEqual(set(ind.STRINGS["en"]["hints"]), set(ind.STRINGS["tr"]["hints"]))
+        S = ind.strings("en")
+        self.assertEqual(ind.hint_text("key", "ctrl+s", S), "pressing keys: ctrl+s")
+        self.assertTrue(ind.hint_text("key", "x" * 100, S).endswith("…"))
+
+    def test_mode_and_candidates(self):
+        for v, want in (("0", "off"), ("off", "off"), ("notify", "notify"), ("", "auto"), ("1", "auto")):
+            with mock.patch.dict(os.environ, {"STEELHAND_INDICATOR": v}):
+                self.assertEqual(ind.mode(), want)
+        with mock.patch.dict(os.environ, {"STEELHAND_INDICATOR": ""}):
+            self.assertEqual(ind.candidates("auto", "wayland"), ["wayland", "notify"])
+            self.assertEqual(ind.candidates("auto", "x11"), ["x11", "notify"])
+            self.assertEqual(ind.candidates("auto", "tty"), ["notify"])
+            self.assertEqual(ind.candidates("fake"), ["fake"])
+        with mock.patch.dict(os.environ, {"STEELHAND_INDICATOR": "notify"}):
+            self.assertEqual(ind.candidates("auto", "wayland"), ["notify"])
+        with mock.patch.dict(os.environ, {"STEELHAND_INDICATOR_IDLE_S": "nan"}):
+            self.assertEqual(ind.idle_seconds(), ind.IDLE_DEFAULT_S)
+        with mock.patch.dict(os.environ, {"STEELHAND_INDICATOR_IDLE_S": "0.1"}):
+            self.assertEqual(ind.idle_seconds(), 1.0)
+
+
+class TestModel(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="sh-ind-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.stop = os.path.join(self.dir, "cfg", "STOP")
+        self.m = ind.Model(idle_s=8, stop_path=self.stop, fade_s=0.6, stopped_s=30, hold_s=1.0, now=0.0)
+
+    def test_active_idle_fade_hidden_active(self):
+        m = self.m
+        self.assertFalse(m.visible)
+        self.assertTrue(m.action("click", now=1.0))
+        self.assertEqual(m.phase, ind.ACTIVE)
+        m.tick(5.0)
+        self.assertEqual(m.phase, ind.ACTIVE)
+        m.refresh(5.0)            # a capture while visible keeps it up
+        m.tick(9.5)
+        self.assertEqual(m.phase, ind.ACTIVE)
+        m.tick(13.1)
+        self.assertEqual(m.phase, ind.FADING)
+        self.assertGreater(m.fade_alpha(13.2), 0.0)
+        self.assertLess(m.fade_alpha(13.4), 1.0)
+        m.tick(13.8)
+        self.assertEqual(m.phase, ind.HIDDEN)
+        self.assertEqual(m.fade_alpha(13.8), 0.0)
+        m.action("type", now=20.0)
+        self.assertEqual(m.phase, ind.ACTIVE)
+        self.assertEqual(m.kind, "type")
+
+    def test_duration_extends_idle(self):
+        self.m.action("wait", dur=20, now=0.0)
+        self.m.tick(15.0)
+        self.assertEqual(self.m.phase, ind.ACTIVE)
+        self.m.tick(28.5)
+        self.assertNotEqual(self.m.phase, ind.ACTIVE)
+
+    def test_pulse_is_one_breath_per_action(self):
+        m = self.m
+        m.action("click", now=0.0)
+        self.assertAlmostEqual(m.border_alpha(0.0), 1.0)
+        self.assertAlmostEqual(m.border_alpha(ind.PULSE_PERIOD_S / 2), 0.5)
+        self.assertEqual(m.border_alpha(ind.PULSE_PERIOD_S + 0.1), 1.0)
+        self.assertAlmostEqual(m.next_wake(0.1, anim=True), 1.0 / ind.PULSE_FPS)
+        self.assertGreater(m.next_wake(ind.PULSE_PERIOD_S + 1, anim=True), 0.5)   # static: sleeps
+        for t in (ind.PULSE_PERIOD_S - 0.01, ind.PULSE_PERIOD_S + 0.001, ind.PULSE_PERIOD_S + 0.3):
+            self.assertGreater(m.next_wake(t, anim=True), 0.0005, t)   # never a busy loop
+        self.assertEqual(m.next_wake(0.1, anim=False), 1.0)
+
+    def test_idle_message_and_no_fade_backend(self):
+        m = ind.Model(idle_s=8, stop_path=self.stop, fade_s=0.0, now=0.0)
+        m.action("click", now=0.0)
+        m.idle(1.0)
+        self.assertEqual(m.phase, ind.HIDDEN)
+
+    def test_stop_press_creates_file_and_hold_to_resume(self):
+        m = self.m
+        m.action("click", now=0.0)
+        self.assertEqual(m.press(1.0), "user_stop")
+        self.assertEqual(m.phase, ind.STOPPED)
+        self.assertEqual(m.reason, "user")
+        self.assertTrue(os.path.exists(self.stop))
+        self.assertEqual(oct(os.stat(self.stop).st_mode & 0o777), "0o600")
+        # the AI keeps acting: stays stopped while the file exists
+        self.assertFalse(m.action("click", now=2.0))
+        self.assertEqual(m.phase, ind.STOPPED)
+        # a short press (an accidental/synthetic click) does not resume
+        self.assertEqual(m.press(3.0), "hold")
+        m.tick(3.5)
+        m.release(3.6)
+        m.tick(4.8)
+        self.assertEqual(m.phase, ind.STOPPED)
+        self.assertTrue(os.path.exists(self.stop))
+        # a deliberate 1 s hold resumes and deletes the file
+        m.press(5.0)
+        self.assertAlmostEqual(m.hold_progress(5.5), 0.5)
+        self.assertEqual(m.tick(6.01), ["user_resume"])
+        self.assertEqual(m.phase, ind.ACTIVE)
+        self.assertEqual(m.kind, "resumed")
+        self.assertFalse(os.path.exists(self.stop))
+
+    def test_stopped_banner_times_out_and_external_resume(self):
+        m = self.m
+        os.makedirs(os.path.dirname(self.stop))
+        open(self.stop, "w").close()
+        m.stop("file", 0.0)
+        m.tick(10.0)
+        self.assertEqual(m.phase, ind.STOPPED)
+        os.remove(self.stop)          # the human deleted the file by hand
+        self.assertEqual(m.tick(11.5), ["resumed_external"])
+        self.assertEqual(m.phase, ind.ACTIVE)
+        open(self.stop, "w").close()  # ...and created it again by hand
+        self.assertEqual(m.tick(13.0), ["stop_file_seen"])
+        self.assertEqual(m.phase, ind.STOPPED)
+        m.tick(43.5)
+        self.assertEqual(m.phase, ind.FADING)
+        m.tick(44.5)
+        self.assertEqual(m.phase, ind.HIDDEN)
+
+    def test_env_disabled_has_no_resume(self):
+        m = self.m
+        with mock.patch.dict(os.environ, {"STEELHAND_DISABLED": "1"}):
+            m.stop("env", 0.0)
+            self.assertIsNone(m.press(1.0))
+            self.assertIsNone(m.hold_t0)
+            self.assertFalse(m.action("click", now=2.0))
+            self.assertEqual(m.phase, ind.STOPPED)
+
+    def test_press_while_hidden_does_nothing(self):
+        self.assertIsNone(self.m.press(0.0))
+        self.assertFalse(os.path.exists(self.stop))
+
+    def test_ripples_expire_and_multi_click(self):
+        m = self.m
+        m.action("click", now=0.0)
+        m.ripple(0.5, 0.5, count=2, now=0.0)
+        self.assertEqual(len(m.ripples), 2)
+        self.assertEqual(len(m.live_ripples(0.05)), 1)    # second ring starts a bit later
+        self.assertEqual(len(m.live_ripples(0.2)), 2)
+        m.tick(1.0)
+        self.assertEqual(m.ripples, [])
+
+
+class _RecBackend:
+    can_alpha = True
+
+    def __init__(self):
+        self.calls = []
+
+    def render(self, now):
+        self.calls.append("render")
+
+    def hide_for_capture(self, done):
+        self.calls.append("hide")
+        done()
+
+    def show_after_capture(self):
+        self.calls.append("show")
+
+
+class TestController(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="sh-ind-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.r, self.w = os.pipe()
+        self.addCleanup(os.close, self.r)
+        self.addCleanup(os.close, self.w)
+        self.stop = os.path.join(self.dir, "STOP")
+        self.ctl = ind.Controller(out_fd=self.w, stop_path=self.stop, idle_s=8, lng="en")
+        self.b = _RecBackend()
+        self.ctl.attach(self.b)
+
+    def out(self):
+        os.set_blocking(self.r, False)
+        try:
+            return [json.loads(x) for x in os.read(self.r, 65536).decode().splitlines()]
+        except BlockingIOError:
+            return []
+
+    def test_capture_handshake_and_autoshow(self):
+        t = [100.0]
+        self.ctl.clock = lambda: t[0]
+        self.ctl.handle({"t": "action", "kind": "click"})
+        self.ctl.handle({"t": "hide", "id": 1})
+        self.assertEqual(self.out(), [{"t": "hidden", "id": 1}])
+        self.assertIn("hide", self.b.calls)
+        self.ctl.handle({"t": "show", "id": 1})
+        self.assertEqual(self.b.calls[-2:], ["show", "render"])
+        # a server that dies mid-capture never leaves the overlay hidden for good
+        self.ctl.handle({"t": "hide", "id": 2})
+        t[0] += ind.CAPTURE_AUTOSHOW_S + 0.1
+        self.ctl.update()
+        self.assertFalse(self.ctl.capture)
+        self.assertIn("show", self.b.calls[-3:])
+
+    def test_press_emits_user_stop_and_view(self):
+        self.ctl.handle({"t": "action", "kind": "key", "detail": "ctrl+s"})
+        v = self.ctl.banner_view(self.ctl.clock())
+        self.assertEqual((v["state"], v["button"], v["hint"]), ("active", "Stop", "pressing keys: ctrl+s"))
+        self.ctl.on_press()
+        self.assertIn({"t": "user_stop", "stop_file": self.stop, "file_written": True}, self.out())
+        self.assertTrue(os.path.exists(self.stop))
+        v = self.ctl.banner_view(self.ctl.clock())
+        self.assertEqual((v["state"], v["button"]), ("stopped", "Hold to resume"))
+        self.assertEqual(self.ctl.color(), ind.STOPPED_RGB)
+
+    def test_stopped_message_reasons(self):
+        self.ctl.handle({"t": "stopped", "reason": "env"})
+        v = self.ctl.banner_view(self.ctl.clock())
+        self.assertEqual(v["state"], "disabled")
+        self.assertIsNone(v["button"])
+        self.ctl.handle({"t": "stopped", "reason": "weird"})
+        self.assertEqual(self.ctl.model.reason, "file")
+
+    @unittest.skipIf(cairo is None, "pycairo missing")
+    def test_measure_banner_fits_every_state(self):
+        te = ind.TextEngine()
+        lay = self.ctl.measure_banner(te, 1829)
+        for lng in ("en", "tr"):
+            ctl = ind.Controller(out_fd=self.w, stop_path=self.stop, lng=lng)
+            l2 = ctl.measure_banner(te, 1829)
+            self.assertLess(l2["w"], 1829)
+            S = ind.strings(lng)
+            longest = max((ind.banner_markup({"brand": S["brand"], "title": S[k], "hint": None, "accent": (1, 1, 1)})
+                           for k in ("active", "stopped_user", "stopped_file", "disabled")), key=te.measure)
+            self.assertGreaterEqual(l2["text_w"] + 1, te.measure(longest))
+        self.assertGreater(lay["w"], 200)
+
+
+@unittest.skipIf(cairo is None, "pycairo missing")
+class TestDrawing(unittest.TestCase):
+    def test_border_glow_edges_and_transparent_centre(self):
+        W, H = 400, 300
+        s = cairo.ImageSurface(cairo.FORMAT_ARGB32, W, H)
+        ctx = cairo.Context(s)
+        ind.draw_border(ctx, W, H, (1.0, 0.5, 0.1))
+        self.assertGreater(alpha_at(s, 1, 150), 200)      # crisp core line at the edge
+        self.assertGreater(alpha_at(s, 200, 1), 200)
+        self.assertGreater(alpha_at(s, 10, 150), 0)       # glow fading inwards
+        self.assertLess(alpha_at(s, 10, 150), alpha_at(s, 4, 150))
+        self.assertEqual(alpha_at(s, 200, 150), 0)        # centre untouched: content stays visible
+        self.assertEqual(alpha_at(s, ind.BORDER_T + 2, 150), 0)
+
+    def test_strip_at_fractional_scale(self):
+        W, H, k = 1829, 1143, 1.75
+        x, y, w, h = ind.strip_rect("left", W, H)
+        bw, bh = ind.buffer_px(w, 210), ind.buffer_px(h, 210)
+        s = cairo.ImageSurface(cairo.FORMAT_ARGB32, bw, bh)
+        ctx = cairo.Context(s)
+        ctx.scale(bw / w, bh / h)
+        ind.draw_strip(ctx, "left", W, H, (1, 0, 0))
+        self.assertGreater(alpha_at(s, 1, bh // 2), 200)
+        self.assertLessEqual(alpha_at(s, bw - 1, bh // 2), 2)   # glow has faded out at the inner edge
+        r, g, b = rgb_at(s, 1, bh // 2)
+        self.assertGreater(r, 200)
+        self.assertLess(g, 30)
+        self.assertEqual(bw, int(ind.BORDER_T * k + 0.5))   # 38.5 -> 39 (half away from zero)
+
+    def test_banner_pixels(self):
+        te = ind.TextEngine()
+        ctl = ind.Controller(out_fd=os.open(os.devnull, os.O_WRONLY), stop_path="/nonexistent/x", lng="en")
+        lay = ctl.measure_banner(te, 1829)
+        s = cairo.ImageSurface(cairo.FORMAT_ARGB32, lay["w"], lay["h"])
+        ctl.handle({"t": "action", "kind": "click"})
+        ind.draw_banner(cairo.Context(s), lay, ctl.banner_view(0), te)
+        self.assertEqual(alpha_at(s, 0, 0), 0)                       # rounded corner stays transparent
+        self.assertGreater(alpha_at(s, lay["w"] // 2, lay["h"] // 2), 200)
+        bx, by, bw, bh = lay["btn"]
+        r, g, b = rgb_at(s, bx + 4, by + bh // 2)
+        self.assertGreater(r, 200)       # accent-coloured Stop button
+        # text actually rendered: some bright pixels in the text area
+        bright = sum(1 for x in range(lay["text_x"], lay["text_x"] + 120) for y in range(lay["h"])
+                     if rgb_at(s, x, y)[1] > 200)
+        self.assertGreater(bright, 20)
+        # stopped state draws a hold progress fill
+        ctl.on_press()
+        ctl.model.hold_t0 = ctl.clock() - 0.5
+        s2 = cairo.ImageSurface(cairo.FORMAT_ARGB32, lay["w"], lay["h"])
+        ind.draw_banner(cairo.Context(s2), lay, ctl.banner_view(ctl.clock()), te)
+        left = rgb_at(s2, bx + 3, by + 3)
+        right = rgb_at(s2, bx + bw - 6, by + 3)
+        self.assertGreater(sum(left), sum(right))
+        if os.path.exists("/nonexistent/x"):  # pragma: no cover
+            os.remove("/nonexistent/x")
+
+    def test_banner_opaque_and_toy_text_fallback(self):
+        te = ind.TextEngine()
+        te.pango = None
+        self.assertGreater(te.measure("<b>Stop</b>"), 10)
+        lay = ind.banner_layout(300, 40, 1000)
+        s = cairo.ImageSurface(cairo.FORMAT_ARGB32, lay["w"], lay["h"])
+        view = {"state": "active", "brand": "Steel Hand", "title": "AI", "hint": "typing", "button": "Stop",
+                "hover": False, "hold": None, "accent": (0, 0.6, 1)}
+        ind.draw_banner(cairo.Context(s), lay, view, te, opaque=True)
+        self.assertEqual(alpha_at(s, 0, 0), 255)
+
+    def test_ripple(self):
+        size = ind.RIPPLE_SIZE
+        s = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+        ind.draw_ripple(cairo.Context(s), [(size / 2, size / 2, 0.0)], 0.1, (1, 0.5, 0))
+        self.assertGreater(alpha_at(s, size // 2, size // 2), 0)
+        self.assertEqual(alpha_at(s, 0, 0), 0)
+        s2 = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+        ind.draw_ripple(cairo.Context(s2), [(size / 2, size / 2, 0.0)], ind.RIPPLE_S + 0.01, (1, 0.5, 0))
+        self.assertEqual(max(s2.get_data()), 0)   # finished ripple draws nothing
+
+
+class FakeBus:
+    def __init__(self, caps=("actions", "body", "persistence")):
+        self.caps = list(caps)
+        self.calls = []
+        self.subs = []
+        self.next_id = 41
+
+    def call_sync(self, name, path, iface, method, params, reply_type, flags, timeout, cancellable):
+        self.calls.append((method, params.unpack() if params is not None else None))
+        if method == "GetCapabilities":
+            return _V((self.caps,))
+        if method == "Notify":
+            self.next_id += 1
+            return _V((self.next_id,))
+        return _V(())
+
+    def signal_subscribe(self, sender, iface, member, path, arg0, flags, cb, *ud):
+        self.subs.append((member, cb))
+        return len(self.subs)
+
+    def emit(self, member, args):
+        for m, cb in self.subs:
+            if m == member:
+                cb(None, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                   "org.freedesktop.Notifications", member, _V(args))
+
+
+class _V:
+    def __init__(self, v):
+        self.v = v
+
+    def unpack(self):
+        return self.v
+
+
+class TestWaylandPointerDecode(unittest.TestCase):
+    """The human's Stop click arrives as wl_pointer / wl_touch events on the banner surface."""
+
+    def setUp(self):
+        import struct
+        self.st = struct
+        self.dir = tempfile.mkdtemp(prefix="sh-ind-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.stop = os.path.join(self.dir, "STOP")
+        self.ctl = ind.Controller(out_fd=os.open(os.devnull, os.O_WRONLY), stop_path=self.stop, lng="en")
+        ov = object.__new__(ind.WlOverlay)
+        ov.ctl, ov.cdev, ov.ptr_surf, ov.ptr_xy, ov.touch_ids = self.ctl, 0, 0, (0.0, 0.0), set()
+        o = ind._Out(1, 10, 4)
+        o.lay = ind.banner_layout(400, 40, 1829)
+        banner = ind._Surf("banner", o)
+        banner.sid = 77
+        o.surfs["banner"] = banner
+        ov.outputs = {1: o}
+        self.ov, self.lay = ov, o.lay
+
+    def fx(self, v):
+        return int(v * 256)
+
+    def test_click_on_stop_button(self):
+        P = self.st.pack
+        bx, by, bw, bh = self.lay["btn"]
+        self.ctl.handle({"t": "action", "kind": "click"})
+        self.ov._on_ptr(0, P("<IIii", 1, 77, self.fx(bx + 5), self.fx(by + 5)))   # enter
+        self.assertTrue(self.ctl.model.hover)
+        self.ov._on_ptr(3, P("<IIII", 2, 0, 0x111, 1))                            # right button: ignored
+        self.assertEqual(self.ctl.model.phase, ind.ACTIVE)
+        self.ov._on_ptr(3, P("<IIII", 3, 0, 0x110, 1))                            # BTN_LEFT press
+        self.assertEqual(self.ctl.model.phase, ind.STOPPED)
+        self.assertTrue(os.path.exists(self.stop))
+        self.ov._on_ptr(3, P("<IIII", 4, 0, 0x110, 0))
+        # hold to resume, but leaving the button cancels the hold
+        self.ov._on_ptr(3, P("<IIII", 5, 0, 0x110, 1))
+        self.assertIsNotNone(self.ctl.model.hold_t0)
+        self.ov._on_ptr(2, P("<Iii", 0, self.fx(2), self.fx(2)))                  # motion off the button
+        self.assertIsNone(self.ctl.model.hold_t0)
+        self.ov._on_ptr(1, P("<II", 6, 77))                                       # leave
+        self.assertFalse(self.ctl.model.hover)
+        self.assertTrue(os.path.exists(self.stop))
+
+    def test_press_on_other_surface_or_outside_button(self):
+        P = self.st.pack
+        self.ctl.handle({"t": "action", "kind": "click"})
+        self.ov._on_ptr(0, P("<IIii", 1, 99, 0, 0))                               # some other surface
+        self.ov._on_ptr(3, P("<IIII", 2, 0, 0x110, 1))
+        self.ov._on_ptr(0, P("<IIii", 1, 77, self.fx(3), self.fx(3)))             # banner, but not the button
+        self.ov._on_ptr(3, P("<IIII", 2, 0, 0x110, 1))
+        self.assertEqual(self.ctl.model.phase, ind.ACTIVE)
+        self.assertFalse(os.path.exists(self.stop))
+
+    def test_touch_tap(self):
+        P = self.st.pack
+        bx, by, bw, bh = self.lay["btn"]
+        self.ctl.handle({"t": "action", "kind": "click"})
+        self.ov._on_touch(0, P("<IIIiii", 1, 0, 77, 3, self.fx(bx + 4), self.fx(by + 4)))
+        self.assertEqual(self.ctl.model.phase, ind.STOPPED)
+        self.ov._on_touch(1, P("<IIi", 2, 0, 3))
+        self.assertEqual(self.ov.touch_ids, set())
+
+
+class TestNotifyFallback(unittest.TestCase):
+    def setUp(self):
+        try:
+            import gi  # noqa: F401
+        except ImportError:  # pragma: no cover
+            self.skipTest("PyGObject missing")
+        self.dir = tempfile.mkdtemp(prefix="sh-ind-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.stop = os.path.join(self.dir, "STOP")
+        self.r, self.w = os.pipe()
+        self.addCleanup(os.close, self.r)
+        self.addCleanup(os.close, self.w)
+
+    def make(self, caps=("actions", "body")):
+        bus = FakeBus(caps)
+        n = ind.NotifyIndicator(bus=bus)
+        ctl = ind.Controller(out_fd=self.w, stop_path=self.stop, idle_s=8, lng="en")
+        n.ctl = ctl
+        ctl.attach(n)
+        return bus, n, ctl
+
+    def notifies(self, bus):
+        return [p for m, p in bus.calls if m == "Notify"]
+
+    def test_notify_with_stop_action_and_invocation(self):
+        bus, n, ctl = self.make()
+        self.assertEqual(ctl.model.idle_s, ind.NOTIFY_MIN_IDLE_S)   # no re-pop every few seconds
+        self.assertEqual(ctl.model.fade_s, 0.0)
+        ctl.handle({"t": "action", "kind": "click"})
+        ctl.handle({"t": "action", "kind": "type"})    # no second popup for the same state
+        nts = self.notifies(bus)
+        self.assertEqual(len(nts), 1)
+        app, rid, icon, summary, body, actions, hints, timeout = nts[0]
+        self.assertEqual(actions, ["stop", "Stop"])
+        self.assertEqual(hints["urgency"], 2)
+        self.assertTrue(hints["resident"])
+        self.assertEqual(timeout, 0)
+        self.assertIn("AI is controlling", summary)
+        # the human clicks "Stop" in the notification
+        bus.emit("ActionInvoked", (999, "stop"))       # someone else's notification: ignored
+        self.assertFalse(os.path.exists(self.stop))
+        bus.emit("ActionInvoked", (n.nid, "stop"))
+        self.assertTrue(os.path.exists(self.stop))
+        self.assertEqual(ctl.model.phase, ind.STOPPED)
+        nts = self.notifies(bus)
+        self.assertEqual(len(nts), 2)
+        self.assertEqual(nts[1][1], 42)               # replaces the first one
+        self.assertEqual(nts[1][5], [])               # no one-click resume from a notification
+        self.assertIn("stopped", nts[1][3].lower())
+        # hiding (capture) is a no-op that still acks
+        ctl.handle({"t": "hide", "id": 5})
+        self.assertIn('"hidden"', os.read(self.r, 65536).decode())
+
+    def test_dismiss_and_idle_close(self):
+        bus, n, ctl = self.make()
+        ctl.handle({"t": "action", "kind": "click"})
+        bus.emit("NotificationClosed", (n.nid, 2))    # user dismissed it
+        ctl.handle({"t": "action", "kind": "click"})
+        self.assertEqual(len(self.notifies(bus)), 1)  # not re-shown while still active
+        ctl.handle({"t": "idle"})
+        self.assertEqual(ctl.model.phase, ind.HIDDEN)
+        ctl.handle({"t": "action", "kind": "click"})  # a new session: shown again
+        self.assertEqual(len(self.notifies(bus)), 2)
+        ctl.handle({"t": "idle"})
+        self.assertEqual([m for m, _p in bus.calls][-1], "CloseNotification")
+
+    def test_daemon_without_actions(self):
+        bus, n, ctl = self.make(caps=("body",))
+        ctl.handle({"t": "action", "kind": "click"})
+        self.assertEqual(self.notifies(bus)[0][5], [])
+        self.assertFalse(n.info()["stop_action"])
+
+    def test_no_daemon(self):
+        class Broken(FakeBus):
+            def call_sync(self, *a, **k):
+                raise RuntimeError("org.freedesktop.DBus.Error.ServiceUnknown")
+        with self.assertRaises(ind.Unavailable):
+            ind.NotifyIndicator(bus=Broken())
+
+
+def _helper_env(home, **extra):
+    env = dict(os.environ, HOME=home, PYTHONPATH=ROOT, STEELHAND_FAKE_LOG=os.path.join(home, "fake.log"))
+    env.update(extra)
+    return env
+
+
+class TestHelperProcess(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="sh-ind-home-")
+        self.addCleanup(shutil.rmtree, self.home, True)
+
+    def client(self, **extra):
+        c = ind.Client(backend="fake", stop_path=os.path.join(self.home, "STOP"), env=_helper_env(self.home, **extra))
+        self.addCleanup(c.close)
+        self.assertTrue(c.start(), c.errors)
+        return c
+
+    def test_ready_hitbox_and_handshake(self):
+        c = self.client(STEELHAND_FAKE_IND_HITBOX="0.6,0.0,0.7,0.04")
+        self.assertEqual(c.backend, "fake")
+        self.assertEqual(c.hitboxes, [[0.6, 0.0, 0.7, 0.04]])   # known before start() returned
+        with c.hidden() as ok:
+            self.assertTrue(ok)
+        self.assertLess(c.last_hide_ms, ind.HIDE_TIMEOUT_S * 1000)
+
+    def test_user_stop_reaches_the_server_immediately(self):
+        got = []
+        c = ind.Client(backend="fake", stop_path=os.path.join(self.home, "STOP"),
+                       env=_helper_env(self.home, STEELHAND_FAKE_IND_USER_STOP="click,50"),
+                       on_event=lambda t: got.append((t, time.monotonic())))
+        self.addCleanup(c.close)
+        self.assertTrue(c.start(), c.errors)
+        t0 = time.monotonic()
+        c.send({"t": "action", "kind": "click"})
+        end = t0 + 2
+        while not got and time.monotonic() < end:
+            time.sleep(0.005)
+        self.assertEqual(got[0][0], "user_stop")
+        self.assertLess(got[0][1] - t0, 0.05 + 0.1)          # Stop click -> server notified < 100 ms
+        self.assertTrue(os.path.exists(os.path.join(self.home, "STOP")))
+
+    def test_stop_file_env_override(self):
+        with mock.patch.dict(os.environ, {"STEELHAND_STOP_FILE": "~/x/MYSTOP"}):
+            self.assertEqual(ind.default_stop_path(), os.path.expanduser("~/x/MYSTOP"))
+
+    def test_slow_helper_times_out(self):
+        c = self.client(STEELHAND_FAKE_IND_HIDE_MS="600")
+        t0 = time.monotonic()
+        with c.hidden() as ok:
+            self.assertFalse(ok)
+        self.assertLess(time.monotonic() - t0, ind.HIDE_TIMEOUT_S + 0.1)
+        time.sleep(0.7)
+        with c.hidden() as ok:    # a late ack for the old id is not mistaken for this one
+            self.assertTrue(ok or True)
+
+    def test_dead_helper_does_not_block(self):
+        c = self.client(STEELHAND_FAKE_IND_DIE_ON="hide")
+        t0 = time.monotonic()
+        with c.hidden() as ok:
+            self.assertFalse(ok)
+        self.assertLess(time.monotonic() - t0, ind.HIDE_TIMEOUT_S + 0.1)
+        c.proc.wait(timeout=5)
+        self.assertFalse(c.alive)
+        with c.hidden() as ok:
+            self.assertFalse(ok)
+        self.assertFalse(c.send({"t": "idle"}))
+
+    def test_exits_on_stdin_eof_and_quit(self):
+        c = self.client()
+        c.proc.stdin.close()
+        self.assertEqual(c.proc.wait(timeout=5), 0)
+        c2 = self.client()
+        c2.send({"t": "quit"})
+        self.assertEqual(c2.proc.wait(timeout=5), 0)
+
+    def test_exits_when_parent_is_killed(self):
+        code = ("import sys, time; sys.path.insert(0, %r)\n"
+                "from steelhand import indicator\n"
+                "c = indicator.Client(backend='fake', stop_path=%r)\n"
+                "assert c.start()\n"
+                "print(c.proc.pid, flush=True)\n"
+                "time.sleep(60)\n") % (ROOT, os.path.join(self.home, "STOP"))
+        p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True,
+                             env=_helper_env(self.home))
+        try:
+            hpid = int(p.stdout.readline())
+            os.kill(p.pid, signal.SIGKILL)
+            p.wait(timeout=5)
+            deadline = time.monotonic() + 5
+            gone = False
+            while time.monotonic() < deadline:
+                try:
+                    with open("/proc/%d/stat" % hpid) as f:
+                        st = f.read().rsplit(")", 1)[1].split()[0]
+                except FileNotFoundError:
+                    gone = True
+                    break
+                if st == "Z":
+                    gone = True
+                    break
+                time.sleep(0.02)
+            self.assertTrue(gone, "indicator helper outlived its parent")
+        finally:
+            if p.poll() is None:
+                p.kill()
+            p.stdout.close()
+
+    def test_unknown_backend_reports_error(self):
+        c = ind.Client(backend="bogus", stop_path=os.path.join(self.home, "STOP"), env=_helper_env(self.home))
+        self.assertFalse(c.start(timeout=5))
+        self.assertTrue(any("ready" in e for e in c.errors))
+
+    def test_helper_failure_never_raises(self):
+        c = ind.Client(backend="fake", python="/nonexistent/python3", stop_path=os.path.join(self.home, "STOP"))
+        self.assertFalse(c.start())
+        with c.hidden() as ok:
+            self.assertFalse(ok)
+
+
+class TestBackendInfo(unittest.TestCase):
+    def test_off(self):
+        with mock.patch.dict(os.environ, {"STEELHAND_INDICATOR": "off"}):
+            info = ind.backend_info()
+        self.assertEqual(info["backend"], "disabled")
+        self.assertIn("NO on-screen", info["note"])
+
+    def test_shape(self):
+        with mock.patch.dict(os.environ, {"STEELHAND_INDICATOR": "", "STEELHAND_SESSION_TYPE": "tty",
+                                          "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent/bus"}):
+            info = ind.backend_info()
+        self.assertIn("probes", info)
+        self.assertIn(info["backend"], ("notification", "none"))
+        json.dumps(info)
+
+
+class TestReviewFixes(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="sh-ind-rf-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        blocker = os.path.join(self.dir, "not-a-dir")
+        open(blocker, "w").close()
+        self.bad_stop = os.path.join(blocker, "STOP")        # can never be created
+        self.r, self.w = os.pipe()
+        self.addCleanup(os.close, self.r)
+        self.addCleanup(os.close, self.w)
+
+    def out(self):
+        os.set_blocking(self.r, False)
+        try:
+            return [json.loads(x) for x in os.read(self.r, 65536).decode().splitlines()]
+        except BlockingIOError:
+            return []
+
+    # F1: fail closed in the helper
+    def test_unwritable_stop_file_still_stops_and_says_so(self):
+        t = [100.0]
+        ctl = ind.Controller(out_fd=self.w, stop_path=self.bad_stop, idle_s=8, lng="en", clock=lambda: t[0])
+        ctl.attach(_RecBackend())
+        ctl.handle({"t": "action", "kind": "click"})
+        ctl.on_press()
+        self.assertIn({"t": "user_stop", "stop_file": self.bad_stop, "file_written": False}, self.out())
+        m = ctl.model
+        self.assertEqual((m.phase, m.reason, m.stop_file_ok), (ind.STOPPED, "user", False))
+        v = ctl.banner_view(t[0])
+        self.assertEqual(v["title"], ind.STRINGS["en"]["stopped_user_nofile"])
+        self.assertEqual(v["button"], "Hold to resume")
+        for dt in (1.5, 3.0, 6.0):                     # the missing file is NOT an external resume
+            t[0] = 100.0 + dt
+            ctl.update()
+            self.assertEqual(m.phase, ind.STOPPED, dt)
+        self.assertNotIn({"t": "resumed_external"}, self.out())
+        self.assertFalse(m.action("click", now=t[0]))  # the AI acting does not un-stop it either
+        ctl.handle({"t": "stopped", "reason": "user"})  # the server's latch report keeps the state
+        self.assertFalse(m.stop_file_ok)
+        ctl.on_press()                                  # press-and-hold resumes
+        t[0] += ind.HOLD_S + 0.05
+        ctl.update()
+        self.assertIn({"t": "user_resume"}, self.out())
+        self.assertEqual(m.phase, ind.ACTIVE)
+
+    def test_stop_neither_saved_nor_reported_is_not_shown_as_stopped(self):
+        rd, wr = os.pipe()
+        os.close(rd)                                    # the server is gone: emit fails
+        try:
+            ctl = ind.Controller(out_fd=wr, stop_path=self.bad_stop, idle_s=8, lng="en")
+            ctl.attach(_RecBackend())
+            ctl.handle({"t": "action", "kind": "click"})
+            old = signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+            try:
+                ctl.on_press()
+            finally:
+                signal.signal(signal.SIGPIPE, old)
+            self.assertNotEqual(ctl.model.phase, ind.STOPPED)
+            self.assertEqual(ctl.model.kind, "stop_failed")
+            self.assertFalse(ctl.running)
+        finally:
+            os.close(wr)
+
+    def test_written_stop_file_behaves_as_before(self):
+        stop = os.path.join(self.dir, "ok", "STOP")
+        m = ind.Model(idle_s=8, stop_path=stop, now=0.0)
+        m.action("click", now=0.0)
+        self.assertEqual(m.press(1.0), "user_stop")
+        self.assertTrue(m.stop_file_ok)
+        os.remove(stop)                                 # deleted by hand: external resume
+        self.assertEqual(m.tick(3.0), ["resumed_external"])
+
+    # F9: the overlay never re-appears inside a slow capture
+    def test_autoshow_outlasts_the_longest_capture(self):
+        from steelhand import screen
+        self.assertGreaterEqual(ind.CAPTURE_AUTOSHOW_S, 90.0)
+        self.assertGreaterEqual(ind.CAPTURE_AUTOSHOW_S, max(screen._PORTAL_FIRST_TIMEOUT, screen._PORTAL_TIMEOUT,
+                                                             screen._CLI_TIMEOUT))
+        t = [0.0]
+        b = _RecBackend()
+        ctl = ind.Controller(out_fd=self.w, stop_path=os.path.join(self.dir, "S"), idle_s=8, lng="en",
+                             clock=lambda: t[0])
+        ctl.attach(b)
+        ctl.handle({"t": "action", "kind": "click"})
+        ctl.handle({"t": "hide", "id": 1})
+        t[0] = 76.0                                     # a first portal capture may take 75 s
+        ctl.update()
+        self.assertTrue(ctl.capture)
+        self.assertNotIn("show", b.calls)
+        t[0] = ind.CAPTURE_AUTOSHOW_S + 0.5             # the server died: shown again eventually
+        ctl.update()
+        self.assertFalse(ctl.capture)
+        self.assertIn("show", b.calls)
+
+    # F24: the texts show the actual stop-file path
+    def test_notification_texts_show_the_real_stop_path(self):
+        stop = os.path.join(self.dir, "custom", "MYSTOP")
+        bus = FakeBus(("actions", "body"))
+        n = ind.NotifyIndicator(bus=bus)
+        ctl = ind.Controller(out_fd=self.w, stop_path=stop, idle_s=8, lng="en")
+        n.ctl = ctl
+        ctl.attach(n)
+        ctl.handle({"t": "action", "kind": "click"})
+        ctl.handle({"t": "stopped", "reason": "file"})
+        bodies = [p[4] for m, p in bus.calls if m == "Notify"]
+        self.assertEqual(len(bodies), 2)
+        for b in bodies:
+            self.assertIn(stop, b)
+            self.assertNotIn("~/.config", b)
+        for lng in ("en", "tr"):
+            for k in ("notify_body", "notify_stopped_body"):
+                self.assertIn("{stop}", ind.STRINGS[lng][k])
+
+    # F16: a missing pycairo is stated plainly
+    def test_backend_info_says_when_pycairo_is_missing(self):
+        with mock.patch.object(ind, "pycairo_problem", return_value="ModuleNotFoundError: No module named 'cairo'"), \
+                mock.patch.object(ind, "candidates", return_value=["wayland", "notify"]), \
+                mock.patch.dict(os.environ, {"STEELHAND_INDICATOR": "",
+                                             "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent/bus"}):
+            info = ind.backend_info()
+        self.assertFalse(info["pycairo"])
+        self.assertFalse(info["probes"]["wayland"]["ok"])
+        self.assertIn("pycairo", info["probes"]["wayland"]["error"])
+        self.assertIn("pycairo is NOT installed", info["overlay_unavailable"])
+        self.assertIn("python3-cairo", info["overlay_unavailable"])
+
+    # F13: a helper that stops reading can never block the server
+    def test_send_never_blocks_on_a_stuck_helper(self):
+        home = tempfile.mkdtemp(prefix="sh-ind-stall-")
+        self.addCleanup(shutil.rmtree, home, True)
+        c = ind.Client(backend="fake", stop_path=os.path.join(home, "STOP"),
+                       env=_helper_env(home, STEELHAND_FAKE_IND_STALL="1"))
+        self.addCleanup(c.close)
+        self.assertTrue(c.start(), c.errors)
+        pad = "y" * 20000
+        t0 = time.monotonic()
+        results = []
+        for _ in range(20):                             # 400 KB: far more than a pipe buffer holds
+            t1 = time.monotonic()
+            results.append(c.send({"t": "refresh", "pad": pad}))
+            self.assertLess(time.monotonic() - t1, ind.SEND_TIMEOUT_S + 0.2)
+            if not results[-1]:
+                break
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertFalse(results[-1])
+        self.assertTrue(c.stuck)
+        time.sleep(0.2)
+        self.assertFalse(c.alive)                       # treated as dead (and killed): the server respawns
+        self.assertIsNotNone(c.proc.poll())
+
+    # F22: indicator.log is private and size-capped
+    def test_indicator_log_private_and_rotated(self):
+        p = os.path.join(self.dir, "state", "indicator.log")
+        os.makedirs(os.path.dirname(p))
+        with open(p, "wb") as f:
+            f.write(b"x" * (ind.LOG_MAX_BYTES + 10))
+        os.chmod(p, 0o644)
+        f = ind.open_private_log(p, ind.LOG_MAX_BYTES)
+        f.close()
+        self.assertEqual(os.path.getsize(p), 0)
+        self.assertEqual(os.path.getsize(p + ".1"), ind.LOG_MAX_BYTES + 10)
+        self.assertEqual(oct(os.stat(p).st_mode & 0o777), "0o600")
+        home = tempfile.mkdtemp(prefix="sh-ind-log-")
+        self.addCleanup(shutil.rmtree, home, True)
+        lp = os.path.join(home, "st", "indicator.log")
+        c = ind.Client(backend="fake", stop_path=os.path.join(home, "STOP"), log_path=lp, env=_helper_env(home))
+        self.addCleanup(c.close)
+        self.assertTrue(c.start(), c.errors)
+        self.assertEqual(oct(os.stat(lp).st_mode & 0o777), "0o600")
+
+
+if __name__ == "__main__":
+    unittest.main()

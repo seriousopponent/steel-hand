@@ -1,0 +1,2560 @@
+"""On-screen "AI is controlling this computer" indicator for Steel Hand.
+
+Runs as a detached helper process owned by the MCP server
+(``python3 -m steelhand.indicator``); the server talks to it with newline-delimited
+JSON on the helper's stdin/stdout (see ``Client`` at the bottom of this file).
+
+What the human sees while the AI acts:
+  * a soft glowing border around every monitor, gently "breathing";
+  * a small pill-shaped banner (top centre by default) "Steel Hand - AI is controlling
+    this computer - <what it is doing>" with a Stop button;
+  * a short ripple wherever the AI clicked / scrolled / dropped.
+Clicking Stop creates the kill-switch file (STEELHAND_STOP_FILE, else
+$XDG_CONFIG_HOME/steel-hand/STOP, default ~/.config/steel-hand/STOP) and tells the server at
+once; the banner turns red ("stopped by you") and offers *press-and-hold 1 s* to resume (which
+deletes the file).  If the file cannot be written the stop still holds (the server keeps an
+in-memory latch until the human resumes) and the banner says so.
+Everything except the button passes input through to the apps underneath.
+
+Backends (first that works):
+  wayland-layer-shell  raw Wayland client (steelhand._wl) on zwlr_layer_shell_v1, OVERLAY
+                       layer, exclusive zone -1, wl_shm buffers drawn with cairo, fractional
+                       scale via wp_fractional_scale_v1 + wp_viewporter, pulse/fade through
+                       wp_alpha_modifier_v1 (no redraw).  COSMIC, sway, Hyprland, KDE, niri, ...
+  x11-overlay          GTK3 override-redirect popup windows with an XShape input region
+                       (ARGB + glow with a compositing manager, opaque thin strips without).
+  notification         org.freedesktop.Notifications (critical/resident, "Stop" action)
+                       where no overlay is possible (GNOME Wayland, ...).
+
+Screenshots stay clean: before every capture the server sends {"t":"hide"} and waits (hard
+timeout) for {"t":"hidden"}; the helper makes every surface invisible, waits until the
+compositor has processed it (wl_display.sync + frame callback, capped) and acks; after the
+capture the server sends {"t":"show"}.  The helper exits on stdin EOF, on parent death
+(PR_SET_PDEATHSIG + ppid polling) and on {"t":"quit"}.
+
+Environment: STEELHAND_INDICATOR=auto|0|off|notify, STEELHAND_INDICATOR_IDLE_S (default 8),
+STEELHAND_INDICATOR_COLOR (#rrggbb), STEELHAND_INDICATOR_POSITION=top|bottom.
+Only stdlib is imported at module level; cairo / gi are imported lazily.
+"""
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import json
+import math
+import mmap
+import os
+import select
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+
+# --------------------------------------------------------------------------- tunables
+IDLE_DEFAULT_S = 8.0
+FADE_S = 0.6
+STOPPED_S = 30.0          # how long the "stopped by you" banner stays up
+HOLD_S = 1.0              # press-and-hold time for Resume
+RIPPLE_S = 0.38
+PULSE_PERIOD_S = 2.4     # one "breath" of the border after each action, then a static frame
+PULSE_FPS = 8            # (a continuous pulse costs the compositor ~6% of a core at 175%: not worth it)
+ANIM_FPS = 30
+CAPTURE_AUTOSHOW_S = 90.0  # helper re-shows by itself if the server never says "show" (>= the
+                          # longest capture timeout: a first portal capture may take 75 s)
+FRAME_WAIT_S = 0.06       # max wait for the compositor's frame callback after hiding
+X11_SETTLE_S = 0.04       # X11: let the windows underneath repaint after unmapping
+HIDE_TIMEOUT_S = 0.15     # server side: hard cap on the hide handshake
+STARTUP_TIMEOUT_S = 3.0   # server side: wait for the helper's "ready"
+SEND_TIMEOUT_S = 0.25     # server side: a command that cannot be written this fast = stuck helper
+LOG_MAX_BYTES = 1 << 20   # indicator.log is rotated (one .1 generation) beyond this
+NOTIFY_MIN_IDLE_S = 60.0  # notification mode: do not re-pop a critical notification every few seconds
+
+# geometry (logical pixels)
+BORDER_T = 22   # strip thickness: crisp core line + inner glow
+CORE_W = 3
+OPAQUE_T = 5    # X11 without compositing manager: solid strips
+BANNER_H = 30
+BANNER_MARGIN = 4
+BTN_H = 22
+HITBOX_PAD = 4
+RIPPLE_SIZE = 96
+FONT_PX = 13
+
+NAMESPACE = "steel-hand-indicator"
+STOPPED_RGB = (229 / 255.0, 72 / 255.0, 77 / 255.0)   # #E5484D
+DEFAULT_RGB = (1.0, 122 / 255.0, 26 / 255.0)          # #FF7A1A
+
+HIDDEN, ACTIVE, FADING, STOPPED = "hidden", "active", "fading", "stopped"
+
+
+class Unavailable(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- config
+def _truthy(v) -> bool:
+    return str(v or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def mode() -> str:
+    """'off' | 'notify' | 'auto'."""
+    v = os.environ.get("STEELHAND_INDICATOR", "").strip().lower()
+    if v in ("0", "off", "false", "no", "none", "disabled"):
+        return "off"
+    if v in ("notify", "notification", "notifications"):
+        return "notify"
+    return "auto"
+
+
+def idle_seconds() -> float:
+    try:
+        v = float(os.environ.get("STEELHAND_INDICATOR_IDLE_S", IDLE_DEFAULT_S))
+    except ValueError:
+        v = IDLE_DEFAULT_S
+    return max(1.0, min(3600.0, v)) if math.isfinite(v) else IDLE_DEFAULT_S
+
+
+def position() -> str:
+    return "bottom" if os.environ.get("STEELHAND_INDICATOR_POSITION", "").strip().lower() == "bottom" else "top"
+
+
+def parse_color(s, default=DEFAULT_RGB):
+    """'#rrggbb' | 'rrggbb' | '#rgb' | 'r,g,b' (0-255) -> (r, g, b) floats; default on garbage."""
+    if not s:
+        return default
+    s = str(s).strip()
+    try:
+        if "," in s:
+            parts = [float(p) for p in s.split(",")]
+            if len(parts) == 3 and all(0 <= p <= 255 for p in parts):
+                return tuple(p / 255.0 for p in parts)
+            return default
+        h = s.lstrip("#")
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h)
+        if len(h) == 6:
+            return tuple(int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+    except ValueError:
+        pass
+    return default
+
+
+def accent() -> tuple:
+    return parse_color(os.environ.get("STEELHAND_INDICATOR_COLOR"))
+
+
+def lang() -> str:
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"):
+        v = os.environ.get(var, "")
+        if v:
+            return "tr" if v.lower().startswith("tr") else "en"
+    return "en"
+
+
+def default_stop_path() -> str:
+    """STEELHAND_STOP_FILE, else $XDG_CONFIG_HOME/steel-hand/STOP (default ~/.config/steel-hand/STOP)."""
+    from . import env
+    return env.default_stop_file()
+
+
+def env_disabled() -> bool:
+    return _truthy(os.environ.get("STEELHAND_DISABLED"))
+
+
+STRINGS = {
+    "en": {
+        "brand": "Steel Hand",
+        "active": "AI is controlling this computer",
+        "stop": "Stop",
+        "stopped_user": "Stopped by you · AI control is off",
+        "stopped_user_nofile": "Stopped by you · AI control is off (stop file could not be saved)",
+        "stopped_file": "AI control is off (stop file present)",
+        "disabled": "AI control is disabled (STEELHAND_DISABLED)",
+        "resume": "Hold to resume",
+        "notify_summary": "Steel Hand: AI is controlling this computer",
+        "notify_body": "Press Stop to halt it immediately. Kill switch: create {stop}",
+        "notify_stopped": "Steel Hand stopped · AI control is off",
+        "notify_stopped_body": "Delete {stop} to allow AI control again.",
+        "hints": {
+            "click": "clicking", "double_click": "double-clicking", "right_click": "right-clicking",
+            "move": "moving the pointer", "drag": "dragging", "down": "pressing the mouse button",
+            "up": "releasing the mouse button", "scroll": "scrolling", "type": "typing",
+            "key": "pressing keys", "hold_key": "holding a key", "wait": "waiting",
+            "open_app": "opening an app", "open_path": "opening a file or link",
+            "focus_window": "switching windows", "clipboard_write": "writing to the clipboard",
+            "clipboard_read": "reading the clipboard", "resumed": "resumed",
+            "stop_failed": "STOP FAILED",
+        },
+    },
+    "tr": {
+        "brand": "Steel Hand",
+        "active": "AI bilgisayarı kontrol ediyor",
+        "stop": "Durdur",
+        "stopped_user": "Sizin tarafınızdan durduruldu · AI kontrolü kapalı",
+        "stopped_user_nofile": "Sizin tarafınızdan durduruldu · AI kontrolü kapalı (STOP dosyası yazılamadı)",
+        "stopped_file": "AI kontrolü kapalı (STOP dosyası mevcut)",
+        "disabled": "AI kontrolü devre dışı (STEELHAND_DISABLED)",
+        "resume": "Devam için basılı tutun",
+        "notify_summary": "Steel Hand: AI bilgisayarı kontrol ediyor",
+        "notify_body": "Hemen durdurmak için Durdur'a basın. Acil durdurma: {stop} dosyasını oluşturun",
+        "notify_stopped": "Steel Hand durduruldu · AI kontrolü kapalı",
+        "notify_stopped_body": "AI kontrolüne yeniden izin vermek için {stop} dosyasını silin.",
+        "hints": {
+            "click": "tıklıyor", "double_click": "çift tıklıyor", "right_click": "sağ tıklıyor",
+            "move": "imleci taşıyor", "drag": "sürüklüyor", "down": "fare tuşuna basıyor",
+            "up": "fare tuşunu bırakıyor", "scroll": "kaydırıyor", "type": "yazıyor",
+            "key": "tuşlara basıyor", "hold_key": "tuşu basılı tutuyor", "wait": "bekliyor",
+            "open_app": "uygulama açıyor", "open_path": "dosya/bağlantı açıyor",
+            "focus_window": "pencereye geçiyor", "clipboard_write": "panoya yazıyor",
+            "clipboard_read": "panoyu okuyor", "resumed": "devam ediyor",
+            "stop_failed": "DURDURMA BAŞARISIZ",
+        },
+    },
+}
+POINTER_KINDS = ("click", "double_click", "right_click", "move", "drag", "down", "up", "scroll")
+MAX_DETAIL = 24
+
+
+def strings(lng: str | None = None) -> dict:
+    return STRINGS.get(lng or lang(), STRINGS["en"])
+
+
+def hint_text(kind, detail, S) -> str:
+    if not kind:
+        return ""
+    h = S["hints"].get(kind, "")
+    if h and detail:
+        d = str(detail)
+        if len(d) > MAX_DETAIL:
+            d = d[:MAX_DETAIL - 1] + "…"
+        h = "%s: %s" % (h, d)
+    return h
+
+
+# --------------------------------------------------------------------------- kill-switch file
+def engage_stop(path: str) -> bool:
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write("stopped by the user via the Steel Hand on-screen indicator at %s\n"
+                    % datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        return True
+    except OSError:
+        return False
+
+
+def clear_stop(path: str) -> bool:
+    try:
+        os.remove(path)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+# --------------------------------------------------------------------------- geometry (pure)
+def buffer_px(logical: int, scale120: int) -> int:
+    """Buffer size for a surface of `logical` px at a fractional scale given in 120ths
+    (wp_fractional_scale_v1: round half away from zero)."""
+    return max(1, int(math.floor(logical * scale120 / 120.0 + 0.5)))
+
+
+def strip_rect(side: str, W: int, H: int, T: int = BORDER_T) -> tuple:
+    """Output-local logical rectangle (x, y, w, h) of one border strip."""
+    T = min(T, W // 2, H // 2)
+    return {"top": (0, 0, W, T), "bottom": (0, H - T, W, T),
+            "left": (0, T, T, max(1, H - 2 * T)), "right": (W - T, T, T, max(1, H - 2 * T))}[side]
+
+
+SIDES = ("top", "bottom", "left", "right")
+
+
+def banner_layout(text_w: float, btn_label_w: float, out_w: int) -> dict:
+    """Banner geometry (logical px, relative to the banner): w, h, text_x, text_w, btn (x, y, w, h), dot."""
+    h = BANNER_H
+    pad, dot_r = 12, 4
+    dot_cx = pad + dot_r
+    text_x = dot_cx + dot_r + 9
+    inset = (h - BTN_H) // 2
+    bw = int(math.ceil(btn_label_w)) + 2 * 12
+    text_w = int(math.ceil(text_w))
+    w = text_x + text_w + 14 + bw + inset
+    maxw = max(160, out_w - 32)
+    if w > maxw:
+        text_w = max(40, text_w - (w - maxw))
+        w = text_x + text_w + 14 + bw + inset
+    btn = (w - inset - bw, inset, bw, BTN_H)
+    return {"w": int(w), "h": h, "text_x": text_x, "text_w": text_w, "btn": btn, "dot": (dot_cx, h / 2.0)}
+
+
+def banner_origin(out_w: int, out_h: int, bw: int, bh: int, pos: str = "top") -> tuple:
+    """Where a layer surface anchored to one edge (centred) lands, output-local."""
+    x = (out_w - bw) // 2
+    y = BANNER_MARGIN if pos != "bottom" else out_h - BANNER_MARGIN - bh
+    return x, y
+
+
+def union_rect(rects) -> tuple | None:
+    rects = [r for r in rects if r and r[2] > 0 and r[3] > 0]
+    if not rects:
+        return None
+    x0 = min(r[0] for r in rects)
+    y0 = min(r[1] for r in rects)
+    x1 = max(r[0] + r[2] for r in rects)
+    y1 = max(r[1] + r[3] for r in rects)
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+def to_norm(rect, union) -> list:
+    """Global logical rect (x, y, w, h) -> normalized [x0, y0, x1, y1] in screenshot space (clamped)."""
+    ux, uy, uw, uh = union
+    x, y, w, h = rect
+    c = lambda v: round(min(1.0, max(0.0, v)), 6)  # noqa: E731
+    return [c((x - ux) / uw), c((y - uy) / uh), c((x + w - ux) / uw), c((y + h - uy) / uh)]
+
+
+def from_norm(nx: float, ny: float, union) -> tuple:
+    ux, uy, uw, uh = union
+    return ux + nx * uw, uy + ny * uh
+
+
+def hitbox_rect(out_rect, lay: dict, pos: str = "top", pad: int = HITBOX_PAD) -> tuple:
+    """Global logical rect of an output's Stop/Resume button, padded."""
+    ox, oy, ow, oh = out_rect
+    bx, by = banner_origin(ow, oh, lay["w"], lay["h"], pos)
+    x, y, w, h = lay["btn"]
+    return (ox + bx + x - pad, oy + by + y - pad, w + 2 * pad, h + 2 * pad)
+
+
+def in_box(nx: float, ny: float, box) -> bool:
+    return box[0] <= nx <= box[2] and box[1] <= ny <= box[3]
+
+
+def ripple_origin(lx: float, ly: float, out_w: int, out_h: int, size: int = RIPPLE_SIZE) -> tuple:
+    """Top-left (output-local) of the ripple surface kept fully on the output, and the ripple
+    centre inside it."""
+    sx = int(round(min(max(0, lx - size / 2.0), max(0, out_w - size))))
+    sy = int(round(min(max(0, ly - size / 2.0), max(0, out_h - size))))
+    return sx, sy, lx - sx, ly - sy
+
+
+def ring_rects(cx: float, cy: float, r_out: float, r_in: float) -> list:
+    """Row spans approximating an annulus (for an X11 bounding shape without ARGB)."""
+    out = []
+    r_out = max(1.0, r_out)
+    r_in = max(0.0, min(r_in, r_out - 1))
+    for dy in range(-int(r_out), int(r_out) + 1):
+        y = int(round(cy + dy))
+        xo = math.sqrt(max(0.0, r_out * r_out - dy * dy))
+        if abs(dy) < r_in:
+            xi = math.sqrt(max(0.0, r_in * r_in - dy * dy))
+            out.append((int(round(cx - xo)), y, max(1, int(round(xo - xi))), 1))
+            out.append((int(round(cx + xi)), y, max(1, int(round(xo - xi))), 1))
+        else:
+            out.append((int(round(cx - xo)), y, max(1, int(round(2 * xo))), 1))
+    return out
+
+
+def pill_rects(w: int, h: int) -> list:
+    """Row spans of a w x h pill (rounded ends), for an X11 bounding shape."""
+    r = h / 2.0
+    out = []
+    for y in range(h):
+        dy = abs(y + 0.5 - r)
+        dx = r - math.sqrt(max(0.0, r * r - dy * dy))
+        x0 = int(math.floor(dx))
+        out.append((x0, y, max(1, w - 2 * x0), 1))
+    return out
+
+
+# --------------------------------------------------------------------------- drawing (pure cairo)
+class TextEngine:
+    """Pango (markup, ellipsizing, shaping) when available, cairo toy text otherwise."""
+
+    def __init__(self):
+        import cairo
+        self.cairo = cairo
+        self.pango = None
+        try:
+            import gi
+            gi.require_version("Pango", "1.0")
+            gi.require_version("PangoCairo", "1.0")
+            from gi.repository import Pango, PangoCairo
+            self.pango, self.pc = Pango, PangoCairo
+        except Exception:  # noqa: BLE001
+            self.pango = None
+        self._probe = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 4, 4))
+
+    @staticmethod
+    def plain(markup: str) -> str:
+        import html
+        import re
+        return html.unescape(re.sub(r"<[^>]+>", "", markup))
+
+    def _layout(self, ctx, markup, px, max_w=None):
+        P = self.pango
+        lay = self.pc.create_layout(ctx)
+        fd = P.FontDescription.from_string("Sans")
+        fd.set_absolute_size(px * P.SCALE)
+        lay.set_font_description(fd)
+        lay.set_markup(markup, -1)
+        if max_w:
+            lay.set_width(int(max_w * P.SCALE))
+            lay.set_ellipsize(P.EllipsizeMode.END)
+        return lay
+
+    def measure(self, markup: str, px: float = FONT_PX) -> float:
+        if self.pango:
+            return self._layout(self._probe, markup, px).get_pixel_size()[0]
+        c = self._probe
+        c.select_font_face("Sans", self.cairo.FONT_SLANT_NORMAL, self.cairo.FONT_WEIGHT_BOLD)
+        c.set_font_size(px)
+        return c.text_extents(self.plain(markup)).x_advance
+
+    def draw(self, ctx, markup, x, yc, px=FONT_PX, rgba=(1, 1, 1, 1), max_w=None):
+        ctx.set_source_rgba(*rgba)
+        if self.pango:
+            lay = self._layout(ctx, markup, px, max_w)
+            _w, h = lay.get_pixel_size()
+            ctx.move_to(x, yc - h / 2.0)
+            self.pc.show_layout(ctx, lay)
+            return
+        ctx.select_font_face("Sans", self.cairo.FONT_SLANT_NORMAL, self.cairo.FONT_WEIGHT_BOLD)
+        ctx.set_font_size(px)
+        t = self.plain(markup)
+        if max_w:
+            while t and ctx.text_extents(t + "…").x_advance > max_w:
+                t = t[:-1]
+        ext = ctx.text_extents(t)
+        ctx.move_to(x, yc - ext.y_bearing - ext.height / 2.0)
+        ctx.show_text(t)
+
+
+def _clear(ctx):
+    import cairo
+    ctx.save()
+    ctx.set_operator(cairo.OPERATOR_SOURCE)
+    ctx.set_source_rgba(0, 0, 0, 0)
+    ctx.paint()
+    ctx.restore()
+
+
+def draw_border(ctx, W, H, rgb, alpha=1.0, T=BORDER_T, core=CORE_W):
+    """The whole glowing frame of a W x H output in logical px (strips are clipped views of it)."""
+    import cairo
+    r, g, b = rgb
+    T = min(T, W / 2.0, H / 2.0)
+    sides = (
+        ([(0, 0), (W, 0), (W - T, T), (T, T)], (0, 0, 0, T)),
+        ([(0, H), (W, H), (W - T, H - T), (T, H - T)], (0, H, 0, H - T)),
+        ([(0, 0), (0, H), (T, H - T), (T, T)], (0, 0, T, 0)),
+        ([(W, 0), (W, H), (W - T, H - T), (W - T, T)], (W, 0, W - T, 0)),
+    )
+    for pts, (x0, y0, x1, y1) in sides:
+        grad = cairo.LinearGradient(x0, y0, x1, y1)
+        grad.add_color_stop_rgba(0.0, r, g, b, 0.55 * alpha)
+        grad.add_color_stop_rgba(0.3, r, g, b, 0.24 * alpha)
+        grad.add_color_stop_rgba(1.0, r, g, b, 0.0)
+        ctx.move_to(*pts[0])
+        for p in pts[1:]:
+            ctx.line_to(*p)
+        ctx.close_path()
+        ctx.set_source(grad)
+        ctx.fill()
+    ctx.set_source_rgba(r, g, b, 0.95 * alpha)
+    ctx.set_line_width(core)
+    ctx.rectangle(core / 2.0, core / 2.0, W - core, H - core)
+    ctx.stroke()
+
+
+def draw_strip(ctx, side, W, H, rgb, alpha=1.0, T=BORDER_T):
+    """Draw one strip (in strip-local logical coordinates) of the border of a W x H output."""
+    x, y, w, h = strip_rect(side, W, H, T)
+    _clear(ctx)
+    ctx.save()
+    ctx.rectangle(0, 0, w, h)
+    ctx.clip()
+    ctx.translate(-x, -y)
+    draw_border(ctx, W, H, rgb, alpha, T)
+    ctx.restore()
+
+
+def draw_strip_opaque(ctx, w, h, rgb, side):
+    """X11 without a compositing manager: solid accent strip with a darker inner edge."""
+    r, g, b = rgb
+    ctx.set_source_rgb(r, g, b)
+    ctx.paint()
+    ctx.set_source_rgb(r * 0.55, g * 0.55, b * 0.55)
+    if side == "top":
+        ctx.rectangle(0, h - 1, w, 1)
+    elif side == "bottom":
+        ctx.rectangle(0, 0, w, 1)
+    elif side == "left":
+        ctx.rectangle(w - 1, 0, 1, h)
+    else:
+        ctx.rectangle(0, 0, 1, h)
+    ctx.fill()
+
+
+def _pill(ctx, x, y, w, h):
+    r = h / 2.0
+    ctx.new_sub_path()
+    ctx.arc(x + w - r, y + r, r, -math.pi / 2, math.pi / 2)
+    ctx.arc(x + r, y + r, r, math.pi / 2, 3 * math.pi / 2)
+    ctx.close_path()
+
+
+def _esc(s: str) -> str:
+    import html
+    return html.escape(s or "", quote=False)
+
+
+def _hex(rgb) -> str:
+    return "#%02x%02x%02x" % tuple(int(round(max(0, min(1, c)) * 255)) for c in rgb)
+
+
+def banner_markup(view: dict) -> str:
+    m = "<b>%s</b>  ·  %s" % (_esc(view["brand"]), _esc(view["title"]))
+    if view.get("hint"):
+        tint = tuple(0.55 + 0.45 * c for c in view["accent"])
+        m += "<span foreground='%s'>  —  %s</span>" % (_hex(tint), _esc(view["hint"]))
+    return m
+
+
+def draw_banner(ctx, lay: dict, view: dict, te: TextEngine, opaque: bool = False):
+    """view: state ('active'|'stopped'|'disabled'), brand, title, hint, button, hover, hold (0..1|None), accent."""
+    w, h = lay["w"], lay["h"]
+    acc = view["accent"]
+    stopped = view["state"] in ("stopped", "disabled")
+    _clear(ctx)
+    bg = (0.40, 0.06, 0.08, 0.95) if stopped else (0.075, 0.075, 0.095, 0.92)
+    if opaque:
+        ctx.set_source_rgb(*bg[:3])
+        ctx.paint()
+    else:
+        _pill(ctx, 0.5, 0.5, w - 1, h - 1)
+        ctx.set_source_rgba(*bg)
+        ctx.fill_preserve()
+        edge = STOPPED_RGB if stopped else acc
+        ctx.set_source_rgba(edge[0], edge[1], edge[2], 0.9)
+        ctx.set_line_width(1.0)
+        ctx.stroke()
+    # status dot
+    dcx, dcy = lay["dot"]
+    ctx.arc(dcx, dcy, 4, 0, 2 * math.pi)
+    d = (1, 1, 1) if stopped else acc
+    ctx.set_source_rgba(d[0], d[1], d[2], 1)
+    ctx.fill()
+    te.draw(ctx, banner_markup(view), lay["text_x"], h / 2.0, FONT_PX, (1, 1, 1, 0.96), lay["text_w"])
+    if not view.get("button"):
+        return
+    bx, by, bw, bh = lay["btn"]
+    if stopped:
+        _pill(ctx, bx, by, bw, bh)
+        ctx.set_source_rgba(1, 1, 1, 0.20 if view.get("hover") else 0.12)
+        ctx.fill()
+        hold = view.get("hold")
+        if hold:
+            ctx.save()
+            _pill(ctx, bx, by, bw, bh)
+            ctx.clip()
+            ctx.rectangle(bx, by, bw * min(1.0, hold), bh)
+            ctx.set_source_rgba(1, 1, 1, 0.42)
+            ctx.fill()
+            ctx.restore()
+        _pill(ctx, bx + 0.5, by + 0.5, bw - 1, bh - 1)
+        ctx.set_source_rgba(1, 1, 1, 0.7)
+        ctx.set_line_width(1.0)
+        ctx.stroke()
+        label_rgba = (1, 1, 1, 1)
+    else:
+        k = 1.12 if view.get("hover") else 1.0
+        _pill(ctx, bx, by, bw, bh)
+        ctx.set_source_rgb(min(1, acc[0] * k), min(1, acc[1] * k), min(1, acc[2] * k))
+        ctx.fill()
+        # stop glyph
+        label_rgba = (0.08, 0.08, 0.09, 1)
+    lw = te.measure("<b>%s</b>" % _esc(view["button"]))
+    te.draw(ctx, "<b>%s</b>" % _esc(view["button"]), bx + (bw - lw) / 2.0, by + bh / 2.0, FONT_PX - 1, label_rgba)
+
+
+def draw_ripple(ctx, items, now, rgb, size=RIPPLE_SIZE):
+    """items: [(cx, cy, t0)] in surface-local logical px."""
+    import cairo
+    _clear(ctx)
+    r, g, b = rgb
+    for cx, cy, t0 in items:
+        p = (now - t0) / RIPPLE_S
+        if not 0.0 <= p < 1.0:
+            continue
+        e = 1 - (1 - p) ** 3
+        rad = 6 + e * (size / 2.0 - 8)
+        a = 1.0 - p
+        halo = cairo.RadialGradient(cx, cy, 0, cx, cy, rad)
+        halo.add_color_stop_rgba(0, r, g, b, 0.30 * a)
+        halo.add_color_stop_rgba(1, r, g, b, 0.0)
+        ctx.arc(cx, cy, rad, 0, 2 * math.pi)
+        ctx.set_source(halo)
+        ctx.fill()
+        ctx.arc(cx, cy, rad, 0, 2 * math.pi)
+        ctx.set_source_rgba(r, g, b, 0.95 * a)
+        ctx.set_line_width(1.0 + 2.5 * a)
+        ctx.stroke()
+        ctx.arc(cx, cy, 1.5 + 3 * a, 0, 2 * math.pi)
+        ctx.set_source_rgba(1, 1, 1, 0.9 * a)
+        ctx.fill()
+
+
+# --------------------------------------------------------------------------- state machine
+class Model:
+    """Backend-independent indicator state.  All times are monotonic seconds passed in."""
+
+    def __init__(self, idle_s=IDLE_DEFAULT_S, stop_path=None, fade_s=FADE_S, stopped_s=STOPPED_S,
+                 hold_s=HOLD_S, now=0.0):
+        self.idle_s, self.fade_s, self.stopped_s, self.hold_s = idle_s, fade_s, stopped_s, hold_s
+        self.stop_path = stop_path
+        self.phase = HIDDEN
+        self.prev = ACTIVE          # what a fading banner shows
+        self.reason = None          # stopped: 'user' | 'file' | 'env'
+        self.stop_file_ok = True    # stopped: the stop file exists / could be written
+        self.kind = self.detail = None
+        self.t_active = now
+        self.t_action = -1e9
+        self.idle_at = self.fade_t0 = self.stopped_until = 0.0
+        self.ripples: list[tuple] = []   # (nx, ny, t0)
+        self.hold_t0 = None
+        self.hover = False
+        self._file_check_at = 0.0
+
+    # -- queries
+    @property
+    def visible(self) -> bool:
+        return self.phase != HIDDEN
+
+    def shown_state(self) -> str:
+        return self.prev if self.phase == FADING else self.phase
+
+    def stop_present(self) -> bool:
+        try:
+            return bool(self.stop_path) and os.path.exists(self.stop_path)
+        except OSError:
+            return False
+
+    def fade_alpha(self, now) -> float:
+        if self.phase == FADING and self.fade_s > 0:
+            return max(0.0, 1.0 - (now - self.fade_t0) / self.fade_s)
+        return 0.0 if self.phase == HIDDEN else 1.0
+
+    def pulsing(self, now) -> bool:
+        return self.phase == ACTIVE and 0 <= now - self.t_action < PULSE_PERIOD_S
+
+    def border_alpha(self, now) -> float:
+        """1.0 at rest; one smooth dip to 0.5 and back over PULSE_PERIOD_S after each action."""
+        if self.pulsing(now):
+            ph = (now - self.t_action) / PULSE_PERIOD_S
+            return 0.5 + 0.5 * (0.5 + 0.5 * math.cos(2 * math.pi * ph))
+        return 1.0
+
+    def hold_progress(self, now):
+        if self.hold_t0 is None:
+            return None
+        return max(0.0, min(1.0, (now - self.hold_t0) / self.hold_s))
+
+    def live_ripples(self, now) -> list:
+        return [r for r in self.ripples if 0 <= now - r[2] < RIPPLE_S]
+
+    # -- transitions
+    def _activate(self, now):
+        if self.phase != ACTIVE:
+            self.t_active = now
+        self.phase, self.reason, self.prev = ACTIVE, None, ACTIVE
+
+    def action(self, kind, detail=None, dur=0.0, now=0.0) -> bool:
+        """The AI is acting.  Returns False (and keeps showing 'stopped') while the kill switch holds."""
+        if self.phase == STOPPED or (self.phase == FADING and self.prev == STOPPED):
+            if (self.stop_present() or (self.reason == "env" and env_disabled())
+                    or (self.reason == "user" and not self.stop_file_ok)):
+                self.phase, self.prev = STOPPED, STOPPED
+                self.stopped_until = now + self.stopped_s
+                return False
+        self._activate(now)
+        if not self.pulsing(now):
+            self.t_action = now
+        self.kind, self.detail = kind, detail
+        try:
+            dur = float(dur or 0)
+        except (TypeError, ValueError):
+            dur = 0.0
+        self.idle_at = now + max(0.0, min(dur, 900.0)) + self.idle_s
+        return True
+
+    def ripple(self, nx, ny, count=1, now=0.0):
+        if self.phase != ACTIVE:
+            return
+        for i in range(max(1, min(3, int(count or 1)))):
+            self.ripples.append((nx, ny, now + 0.11 * i))
+        self.ripples = self.ripples[-8:]
+
+    def refresh(self, now):
+        if self.phase == ACTIVE:
+            self.idle_at = max(self.idle_at, now + self.idle_s)
+
+    def idle(self, now):
+        if self.phase in (ACTIVE, STOPPED) and self.hold_t0 is None:
+            self._fade(now)
+
+    def stop(self, reason, now, file_ok=None):
+        """``file_ok``: the stop file exists / was written (None: look).  A user stop whose file
+        could not be written is NOT ended by the file's absence, only by hold-to-resume (the
+        server holds an in-memory latch meanwhile)."""
+        if file_ok is None:
+            file_ok = self.stop_present()
+        self.stop_file_ok = bool(file_ok)
+        self.phase, self.prev, self.reason = STOPPED, STOPPED, reason
+        self.stopped_until = now + self.stopped_s
+        self.hold_t0 = None
+        self.ripples = []
+
+    def _fade(self, now):
+        if self.phase in (ACTIVE, STOPPED):
+            self.prev = self.phase
+        self.phase, self.fade_t0 = FADING, now
+        if self.fade_s <= 0:
+            self._hide()
+
+    def _hide(self):
+        self.phase = HIDDEN
+        self.ripples, self.hold_t0, self.hover = [], None, False
+
+    def press(self, now):
+        """Human pressed the banner button.  -> 'user_stop' | 'hold' | None."""
+        st = self.shown_state()
+        if st == ACTIVE and self.phase != HIDDEN:
+            ok = engage_stop(self.stop_path) if self.stop_path else False
+            self.stop("user", now, file_ok=ok)
+            return "user_stop"
+        if st == STOPPED and self.phase != HIDDEN and self.reason != "env":
+            self.phase = STOPPED
+            self.stopped_until = max(self.stopped_until, now + 5.0)
+            self.hold_t0 = now
+            return "hold"
+        return None
+
+    def release(self, now):
+        self.hold_t0 = None
+
+    def stop_not_engaged(self, now):
+        """A Stop press that neither wrote the file nor reached the server: do not pretend."""
+        self._activate(now)
+        self.kind, self.detail = "stop_failed", None
+        self.idle_at = now + self.idle_s
+
+    def tick(self, now) -> list:
+        ev = []
+        if self.hold_t0 is not None and now - self.hold_t0 >= self.hold_s:
+            self.hold_t0 = None
+            if self.stop_path:
+                clear_stop(self.stop_path)
+            self._activate(now)
+            self.kind, self.detail = "resumed", None
+            self.idle_at = now + self.idle_s
+            ev.append("user_resume")
+        if self.phase != HIDDEN and now >= self._file_check_at:
+            self._file_check_at = now + 1.0
+            present = self.stop_present()
+            if self.phase == STOPPED and present:
+                self.stop_file_ok = True      # (re)created: its later deletion resumes
+            if self.phase == ACTIVE and present:
+                self.stop("file", now)
+                ev.append("stop_file_seen")
+            elif (self.phase == STOPPED and self.reason in ("user", "file") and not present
+                  and self.stop_file_ok and self.hold_t0 is None):
+                self._activate(now)
+                self.kind, self.detail = "resumed", None
+                self.idle_at = now + min(self.idle_s, 4.0)
+                ev.append("resumed_external")
+        if self.phase == ACTIVE and now >= self.idle_at:
+            self._fade(now)
+        elif self.phase == STOPPED and now >= self.stopped_until and self.hold_t0 is None:
+            self._fade(now)
+        if self.phase == FADING and now - self.fade_t0 >= self.fade_s:
+            self._hide()
+        self.ripples = [r for r in self.ripples if now - r[2] < RIPPLE_S]
+        return ev
+
+    def next_wake(self, now, anim=True) -> float:
+        if self.phase == HIDDEN:
+            return 5.0
+        c = [1.0]
+        if self.phase == ACTIVE:
+            c.append(self.idle_at - now)
+            if anim and self.pulsing(now):
+                # next pulse frame, or exactly the end of the breath so the border settles at alpha 1.0
+                c.append(min(1.0 / PULSE_FPS, self.t_action + PULSE_PERIOD_S - now + 0.001))
+        elif self.phase == STOPPED:
+            c.append(self.stopped_until - now)
+        elif self.phase == FADING:
+            c.append(1.0 / ANIM_FPS if anim else 0.0)
+        if self.ripples or self.hold_t0 is not None:
+            c.append(1.0 / ANIM_FPS)
+        return max(0.0, min(c))
+
+
+# --------------------------------------------------------------------------- protocol
+def parse_message(line):
+    """One command line from the server -> dict with a string 't', or None (ignored)."""
+    if isinstance(line, bytes):
+        try:
+            line = line.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    line = line.strip()
+    if not line:
+        return None
+    try:
+        m = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(m, dict) or not isinstance(m.get("t"), str):
+        return None
+    return m
+
+
+def _num01(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        return None
+    return min(1.0, max(0.0, float(v)))
+
+
+class Controller:
+    """Glue between the server's commands, the Model and one backend."""
+
+    def __init__(self, out_fd=1, stop_path=None, idle_s=None, lng=None, parent=None, clock=time.monotonic):
+        self.out_fd = out_fd
+        self.clock = clock
+        self.S = strings(lng)
+        self.accent = accent()
+        self.stop_path = stop_path or default_stop_path()
+        self.model = Model(idle_s if idle_s is not None else idle_seconds(), self.stop_path, now=clock())
+        self.backend = None
+        self.running = True
+        self.parent = parent
+        self._inbuf = b""
+        self._parent_check_at = 0.0
+        self.capture = False
+        self.capture_until = 0.0
+        self.hitboxes: list = []
+
+    # -- output
+    def emit(self, obj) -> bool:
+        try:
+            os.write(self.out_fd, (json.dumps(obj, separators=(",", ":")) + "\n").encode())
+            return True
+        except OSError:
+            self.running = False
+            return False
+
+    def set_hitboxes(self, boxes):
+        boxes = [list(b) for b in boxes]
+        if boxes != self.hitboxes:
+            self.hitboxes = boxes
+            self.emit({"t": "hitbox", "boxes": boxes})
+
+    def attach(self, backend):
+        self.backend = backend
+        if getattr(backend, "min_idle_s", 0):
+            self.model.idle_s = max(self.model.idle_s, backend.min_idle_s)
+        if not getattr(backend, "can_alpha", False):
+            self.model.fade_s = 0.0
+
+    # -- input
+    def feed(self, data: bytes):
+        if not data:
+            self.running = False
+            return
+        self._inbuf += data
+        while b"\n" in self._inbuf:
+            line, self._inbuf = self._inbuf.split(b"\n", 1)
+            m = parse_message(line)
+            if m is not None:
+                self.handle(m)
+        if len(self._inbuf) > 1 << 20:
+            self._inbuf = b""
+
+    def handle(self, m: dict):
+        now = self.clock()
+        t = m["t"]
+        mod = self.model
+        if t == "action":
+            kind = str(m.get("kind") or "")[:32] or None
+            det = m.get("detail")
+            det = str(det)[:80] if isinstance(det, (str, int, float)) and det != "" else None
+            mod.action(kind, det, m.get("dur") or 0, now)
+            x, y = _num01(m.get("x")), _num01(m.get("y"))
+            if x is not None and y is not None:   # spec-compatible: action with coordinates = ripple too
+                x2, y2 = _num01(m.get("x2")), _num01(m.get("y2"))
+                if x2 is not None and y2 is not None:
+                    x, y = x2, y2
+                mod.ripple(x, y, m.get("count", 1), now)
+        elif t == "ripple":
+            x, y = _num01(m.get("x")), _num01(m.get("y"))
+            if x is not None and y is not None:
+                mod.ripple(x, y, m.get("count", 1), now)
+        elif t == "refresh":
+            mod.refresh(now)
+        elif t == "idle":
+            mod.idle(now)
+        elif t == "stopped":
+            r = m.get("reason")
+            r = r if r in ("user", "file", "env") else "file"
+            if r == "user" and mod.phase == STOPPED and mod.reason == "user":
+                mod.stop(r, now, file_ok=mod.stop_file_ok or None)    # keep the file state
+            else:
+                mod.stop(r, now)
+        elif t == "hide":
+            mod.refresh(now)
+            hid = m.get("id")
+            self.capture, self.capture_until = True, now + CAPTURE_AUTOSHOW_S
+            if self.backend is None:
+                self.emit({"t": "hidden", "id": hid})
+            else:
+                self.backend.hide_for_capture(lambda hid=hid: self.emit({"t": "hidden", "id": hid}))
+            return
+        elif t == "show":
+            self._show()
+        elif t == "quit":
+            self.running = False
+            return
+        elif t == "ping":
+            self.emit({"t": "pong", "id": m.get("id"), "phase": mod.phase, "capture": self.capture})
+            return
+        else:
+            return
+        self.update(now)
+
+    def _show(self):
+        if self.capture:
+            self.capture = False
+            if self.backend is not None:
+                self.backend.show_after_capture()
+
+    # -- from the backend (human input)
+    def on_press(self):
+        now = self.clock()
+        r = self.model.press(now)
+        if r == "user_stop":
+            self._report_user_stop(now)
+        self.update(now)
+
+    def _report_user_stop(self, now):
+        sent = self.emit({"t": "user_stop", "stop_file": self.stop_path,
+                          "file_written": self.model.stop_file_ok})
+        if not sent and not self.model.stop_file_ok:
+            self.model.stop_not_engaged(now)      # neither the file nor the server got it
+
+    def on_release(self):
+        now = self.clock()
+        self.model.release(now)
+        self.update(now)
+
+    def on_hover(self, v: bool):
+        if self.model.hover != bool(v):
+            self.model.hover = bool(v)
+            self.update(self.clock())
+
+    def user_stop(self):
+        """Notification 'Stop' action: stop regardless of hold logic."""
+        now = self.clock()
+        ok = engage_stop(self.stop_path)
+        self.model.stop("user", now, file_ok=ok)
+        self._report_user_stop(now)
+        self.update(now)
+
+    # -- time
+    def update(self, now=None):
+        now = self.clock() if now is None else now
+        for ev in self.model.tick(now):
+            self.emit({"t": ev})
+        if self.capture and now >= self.capture_until:
+            self._show()
+        if self.parent and now >= self._parent_check_at:
+            self._parent_check_at = now + 1.0
+            if os.getppid() != self.parent:
+                self.running = False
+        if self.backend is not None:
+            try:
+                self.backend.render(now)
+            except Unavailable:
+                raise
+            except Exception as e:  # noqa: BLE001 - a drawing bug must not kill the indicator
+                self.emit({"t": "error", "msg": "render: %s: %s" % (type(e).__name__, e)})
+
+    def next_wake(self, now=None) -> float:
+        now = self.clock() if now is None else now
+        c = [self.model.next_wake(now, getattr(self.backend, "can_alpha", False))]
+        if self.capture:
+            c.append(self.capture_until - now)
+        if self.parent:
+            c.append(1.0)
+        bw = getattr(self.backend, "next_wake", None)
+        if bw:
+            v = bw(now)
+            if v is not None:
+                c.append(v)
+        return max(0.0, min(c))
+
+    def banner_view(self, now) -> dict:
+        mod, S = self.model, self.S
+        st = mod.shown_state()
+        hint = None
+        if st == STOPPED:
+            if mod.reason == "env":
+                state, title, button = "disabled", S["disabled"], None
+            elif mod.reason == "user":
+                state, button = "stopped", S["resume"]
+                title = S["stopped_user"] if mod.stop_file_ok else S["stopped_user_nofile"]
+            else:
+                state, title, button = "stopped", S["stopped_file"], S["resume"]
+        else:
+            state, title, button = "active", S["active"], S["stop"]
+            hint = hint_text(mod.kind, mod.detail, S) or None
+        hold = mod.hold_progress(now)
+        if hold is not None:
+            hold = round(hold * 32) / 32.0
+        return {"state": state, "brand": S["brand"], "title": title, "hint": hint, "button": button,
+                "hover": mod.hover, "hold": hold, "accent": self.accent}
+
+    @staticmethod
+    def view_key(v: dict) -> tuple:
+        return (v["state"], v["title"], v["hint"], v["button"], v["hover"], v["hold"], v["accent"])
+
+    def measure_banner(self, te: TextEngine, out_w: int) -> dict:
+        """Fixed banner layout wide enough for every state, so it never resizes."""
+        S = self.S
+        base = {"brand": S["brand"], "accent": self.accent}
+        longest_hint = max((hint_text(k, "ctrl+shift+alt+Delete", S) for k in ("key", "hold_key")), key=len)
+        cands = [banner_markup(dict(base, title=S["active"], hint=h))
+                 for h in [longest_hint] + list(S["hints"].values())]
+        cands += [banner_markup(dict(base, title=S[k], hint=None))
+                  for k in ("stopped_user", "stopped_user_nofile", "stopped_file", "disabled")]
+        text_w = max(te.measure(c) for c in cands)
+        btn_w = max(te.measure("<b>%s</b>" % _esc(S[k]), FONT_PX - 1) for k in ("stop", "resume"))
+        return banner_layout(text_w, btn_w, out_w)
+
+    def color(self):
+        return STOPPED_RGB if self.model.shown_state() == STOPPED else self.accent
+
+
+# --------------------------------------------------------------------------- Wayland backend
+class _Buf:
+    def __init__(self, ov, w, h):
+        import cairo
+        self.ov, self.w, self.h = ov, w, h
+        stride = w * 4
+        size = stride * h
+        fd = os.memfd_create("steelhand-indicator", getattr(os, "MFD_CLOEXEC", 1))
+        try:
+            os.ftruncate(fd, size)
+            self.mm = mmap.mmap(fd, size)
+            pool = ov.w.new_id()
+            ov.w.send(ov.shm, 0, struct.pack("<Ii", pool, size), fds=[fd])
+            self.id = ov.w.new_id()
+            ov.w.send(pool, 0, struct.pack("<Iiiiii", self.id, 0, w, h, stride, 0))  # ARGB8888
+            ov.w.send(pool, 1)
+        finally:
+            os.close(fd)
+        self.surf = cairo.ImageSurface.create_for_data(self.mm, cairo.FORMAT_ARGB32, w, h, stride)
+        self.busy = False
+        ov.h[self.id] = self._ev
+
+    def _ev(self, op, body):
+        if op == 0:
+            self.busy = False
+
+    def destroy(self):
+        self.ov.h.pop(self.id, None)
+        try:
+            self.ov.w.send(self.id, 0)
+        except OSError:
+            pass
+        try:
+            self.surf.finish()
+        except Exception:  # noqa: BLE001
+            pass
+        self.surf = None
+        try:
+            self.mm.close()
+        except (BufferError, ValueError):
+            pass
+
+
+class _Surf:
+    def __init__(self, role, out):
+        self.role, self.out = role, out
+        self.sid = self.lsid = self.vp = self.fs = self.am = 0
+        self.cw = self.ch = 0
+        self.want = (0, 0)
+        self.scale120 = 0
+        self.configured = False
+        self.bufs: list[_Buf] = []
+        self.blank: _Buf | None = None
+        self.key = None
+        self.alpha_sent = None
+        self.margin = None
+        self.origin = (0, 0)
+
+
+class _Out:
+    def __init__(self, gname, oid, ver):
+        self.gname, self.id, self.ver = gname, oid, ver
+        self.geo_xy = (0, 0)
+        self.mode = None
+        self.transform = 0
+        self.scale = 1
+        self.lpos = self.lsize = None
+        self.xdg = 0
+        self.ready = False
+        self.name = ""
+        self.surfs: dict[str, _Surf] = {}
+        self.closed = 0
+        self.lay = None
+
+    def rect(self):
+        if self.lsize and self.lsize[0] > 0:
+            w, h = self.lsize
+        elif self.mode:
+            w, h = self.mode
+            if self.transform in (1, 3, 5, 7):
+                w, h = h, w
+            w, h = int(math.ceil(w / max(1, self.scale))), int(math.ceil(h / max(1, self.scale)))
+        else:
+            return None
+        x, y = self.lpos if self.lpos is not None else self.geo_xy
+        return (x, y, w, h)
+
+
+class WlOverlay:
+    name = "wayland-layer-shell"
+
+    def __init__(self):
+        from . import _wl
+        self._wl = _wl
+        try:
+            self.w = _wl.Wl()
+        except _wl.Unavailable as e:
+            raise Unavailable(str(e))
+        g = self.w.globals
+        missing = [i for i in ("wl_compositor", "wl_shm", "zwlr_layer_shell_v1") if i not in g]
+        if missing:
+            self.w.close()
+            raise Unavailable("compositor lacks %s" % ", ".join(missing))
+        import cairo  # noqa: F401 - fail early if cairo is missing
+        self.ctl = None
+        self.h: dict = {}
+        w = self.w
+        self.comp_v = min(4, w.version_of("wl_compositor"))
+        self.comp = w.bind("wl_compositor", self.comp_v)
+        self.shm = w.bind("wl_shm", 1)
+        self.h[self.shm] = lambda op, b: None
+        self.lsh = w.bind("zwlr_layer_shell_v1", min(4, w.version_of("zwlr_layer_shell_v1")))
+        opt = lambda iface, v: w.bind(iface, min(v, w.version_of(iface))) if iface in g else 0  # noqa: E731
+        self.vpm = opt("wp_viewporter", 1)
+        self.fsm = opt("wp_fractional_scale_manager_v1", 1)
+        self.amm = opt("wp_alpha_modifier_v1", 1)
+        self.csm = opt("wp_cursor_shape_manager_v1", 1)
+        self.xdgm = opt("zxdg_output_manager_v1", 3)
+        self.seat_v = min(5, w.version_of("wl_seat"))
+        self.seat = opt("wl_seat", 5)
+        if self.seat:
+            self.h[self.seat] = self._on_seat
+        self.can_alpha = bool(self.amm)
+        self.ptr = self.touch = self.cdev = 0
+        self.ptr_surf = 0
+        self.ptr_xy = (0.0, 0.0)
+        self.touch_ids: set = set()
+        self.outputs: dict[int, _Out] = {}
+        for name, iface, ver in list(w.global_list):
+            if iface == "wl_output":
+                self._add_output(name, ver)
+        self.capture = False
+        self.pending = None
+        self.te = None
+        try:
+            w.roundtrip(self._dispatch)
+            w.roundtrip(self._dispatch)
+        except (_wl.Unavailable, OSError, EOFError) as e:
+            self.w.close()
+            raise Unavailable("initial roundtrip failed: %s" % e)
+        self.te = TextEngine()
+
+    # -- plumbing
+    def _dispatch(self, oid, op, body):
+        if oid == self.w.reg:
+            if op == 0:
+                name, iface, ver = self._wl.parse_global(body)
+                self.w.globals[iface] = (name, ver)
+                self.w.global_list.append((name, iface, ver))
+                if iface == "wl_output":
+                    self._add_output(name, ver)
+            elif op == 1:
+                self._remove_output(struct.unpack_from("<I", body)[0])
+            return
+        fn = self.h.get(oid)
+        if fn:
+            fn(op, body)
+
+    def _pump(self):
+        for oid, op, body in self.w.events():
+            self._dispatch(oid, op, body)
+
+    def info(self) -> dict:
+        return {"backend": self.name, "outputs": [dict(name=o.name, rect=o.rect(), scale=o.scale)
+                                                   for o in self.outputs.values() if o.ready],
+                "fractional_scale": bool(self.fsm and self.vpm), "alpha_modifier": bool(self.amm),
+                "cursor_shape": bool(self.csm), "pointer": bool(self.seat)}
+
+    # -- outputs
+    def _add_output(self, gname, ver):
+        if gname in self.outputs:
+            return
+        oid = self.w.bind_name(gname, "wl_output", min(4, ver))
+        o = _Out(gname, oid, min(4, ver))
+        self.outputs[gname] = o
+        self.h[oid] = lambda op, b, o=o: self._on_output(o, op, b)
+        if self.xdgm:
+            o.xdg = self.w.new_id()
+            self.w.send(self.xdgm, 1, struct.pack("<II", o.xdg, oid))
+            self.h[o.xdg] = lambda op, b, o=o: self._on_xdg(o, op, b)
+
+    def _remove_output(self, gname):
+        o = self.outputs.pop(gname, None)
+        if not o:
+            return
+        for s in list(o.surfs.values()):
+            self._destroy_surf(s)
+        o.surfs.clear()
+        self.h.pop(o.id, None)
+        self.h.pop(o.xdg, None)
+        if o.xdg:
+            self.w.send(o.xdg, 0)
+        if o.ver >= 3:
+            self.w.send(o.id, 0)
+        self._layout_changed()
+
+    def _on_output(self, o, op, body):
+        if op == 0:
+            x, y, _pw, _ph, _sub = struct.unpack_from("<iiiii", body, 0)
+            off = 20
+            _make, off = self._wl.rstr(body, off)
+            _model, off = self._wl.rstr(body, off)
+            o.geo_xy = (x, y)
+            o.transform = struct.unpack_from("<i", body, off)[0]
+        elif op == 1:
+            flags, mw, mh, _r = struct.unpack_from("<Iiii", body, 0)
+            if flags & 1:
+                o.mode = (mw, mh)
+        elif op == 2:
+            o.ready = True
+            self._layout_changed()
+        elif op == 3:
+            o.scale = max(1, struct.unpack_from("<i", body, 0)[0])
+        elif op == 4:
+            o.name = self._wl.rstr(body, 0)[0] or ""
+
+    def _on_xdg(self, o, op, body):
+        if op == 0:
+            o.lpos = struct.unpack_from("<ii", body, 0)
+        elif op == 1:
+            o.lsize = struct.unpack_from("<ii", body, 0)
+        elif op == 3 and not o.name:
+            o.name = self._wl.rstr(body, 0)[0] or ""
+
+    def _ready_outputs(self):
+        return [o for o in self.outputs.values() if o.ready and o.rect()]
+
+    def _layout_changed(self):
+        if self.te is None or self.ctl is None:
+            return
+        outs = self._ready_outputs()
+        u = union_rect([o.rect() for o in outs])
+        boxes = []
+        for o in outs:
+            lay = self.ctl.measure_banner(self.te, o.rect()[2])
+            if o.lay and o.lay != lay and "banner" in o.surfs:
+                self._destroy_surf(o.surfs.pop("banner"))
+            o.lay = lay
+            if u:
+                boxes.append(to_norm(hitbox_rect(o.rect(), lay, position()), u))
+        self.ctl.set_hitboxes(boxes)
+
+    # -- seat / pointer
+    def _on_seat(self, op, body):
+        if op != 0:
+            return
+        caps = struct.unpack_from("<I", body)[0]
+        if caps & 1 and not self.ptr:
+            self.ptr = self.w.new_id()
+            self.w.send(self.seat, 0, struct.pack("<I", self.ptr))
+            self.h[self.ptr] = self._on_ptr
+            if self.csm:
+                self.cdev = self.w.new_id()
+                self.w.send(self.csm, 1, struct.pack("<II", self.cdev, self.ptr))
+        if caps & 4 and not self.touch:
+            self.touch = self.w.new_id()
+            self.w.send(self.seat, 2, struct.pack("<I", self.touch))
+            self.h[self.touch] = self._on_touch
+
+    def _banner_of(self, sid):
+        for o in self.outputs.values():
+            s = o.surfs.get("banner")
+            if s and s.sid == sid:
+                return s
+        return None
+
+    def _in_btn(self, s, x, y) -> bool:
+        lay = s.out.lay
+        if not lay:
+            return False
+        bx, by, bw, bh = lay["btn"]
+        return bx - 2 <= x <= bx + bw + 2 and by - 2 <= y <= by + bh + 2
+
+    def _on_ptr(self, op, body):
+        if op == 0:  # enter(serial, surface, x, y)
+            serial, sid, fx, fy = struct.unpack_from("<IIii", body)
+            self.ptr_surf, self.ptr_xy = sid, (fx / 256.0, fy / 256.0)
+            s = self._banner_of(sid)
+            if s:
+                if self.cdev:
+                    self.w.send(self.cdev, 1, struct.pack("<II", serial, 4))  # shape: pointer (hand)
+                self.ctl.on_hover(self._in_btn(s, *self.ptr_xy))
+        elif op == 1:  # leave
+            if self._banner_of(self.ptr_surf):
+                self.ctl.on_hover(False)
+                self.ctl.on_release()
+            self.ptr_surf = 0
+        elif op == 2:  # motion(time, x, y)
+            _t, fx, fy = struct.unpack_from("<Iii", body)
+            self.ptr_xy = (fx / 256.0, fy / 256.0)
+            s = self._banner_of(self.ptr_surf)
+            if s:
+                inside = self._in_btn(s, *self.ptr_xy)
+                self.ctl.on_hover(inside)
+                if not inside and self.ctl.model.hold_t0 is not None:
+                    self.ctl.on_release()
+        elif op == 3:  # button(serial, time, button, state)
+            _s, _t, btn, state = struct.unpack_from("<IIII", body)
+            s = self._banner_of(self.ptr_surf)
+            if s and btn == 0x110:  # BTN_LEFT
+                if state == 1 and self._in_btn(s, *self.ptr_xy):
+                    self.ctl.on_press()
+                elif state == 0:
+                    self.ctl.on_release()
+
+    def _on_touch(self, op, body):
+        if op == 0:  # down(serial, time, surface, id, x, y)
+            _s, _t, sid, tid, fx, fy = struct.unpack_from("<IIIiii", body)
+            s = self._banner_of(sid)
+            if s and self._in_btn(s, fx / 256.0, fy / 256.0):
+                self.touch_ids.add(tid)
+                self.ctl.on_press()
+        elif op == 1:  # up(serial, time, id)
+            tid = struct.unpack_from("<IIi", body)[2]
+            if tid in self.touch_ids:
+                self.touch_ids.discard(tid)
+                self.ctl.on_release()
+        elif op == 4:  # cancel
+            if self.touch_ids:
+                self.touch_ids.clear()
+                self.ctl.on_release()
+
+    # -- surfaces
+    def _placement(self, o, role):
+        W, H = o.rect()[2:]
+        T = min(BORDER_T, W // 2, H // 2)
+        if role == "top":
+            return 1 | 4 | 8, (0, T), (0, 0, 0, 0)
+        if role == "bottom":
+            return 2 | 4 | 8, (0, T), (0, 0, 0, 0)
+        if role == "left":
+            return 4 | 1 | 2, (T, 0), (T, 0, T, 0)
+        if role == "right":
+            return 8 | 1 | 2, (T, 0), (T, 0, T, 0)
+        if role == "banner":
+            lay = o.lay
+            if position() == "bottom":
+                return 2, (lay["w"], lay["h"]), (0, 0, BANNER_MARGIN, 0)
+            return 1, (lay["w"], lay["h"]), (BANNER_MARGIN, 0, 0, 0)
+        return 1 | 4, (RIPPLE_SIZE, RIPPLE_SIZE), (0, 0, 0, 0)  # ripple: margins set per frame
+
+    def _create(self, o, role):
+        w = self.w
+        s = _Surf(role, o)
+        s.sid = w.new_id()
+        w.send(self.comp, 0, struct.pack("<I", s.sid))
+        self.h[s.sid] = lambda op, b: None
+        if self.fsm and self.vpm:
+            s.fs = w.new_id()
+            w.send(self.fsm, 1, struct.pack("<II", s.fs, s.sid))
+            self.h[s.fs] = lambda op, b, s=s: self._on_frac(s, op, b)
+        if self.vpm:
+            s.vp = w.new_id()
+            w.send(self.vpm, 1, struct.pack("<II", s.vp, s.sid))
+        if self.amm:
+            s.am = w.new_id()
+            w.send(self.amm, 1, struct.pack("<II", s.am, s.sid))
+        reg = w.new_id()
+        w.send(self.comp, 1, struct.pack("<I", reg))
+        if role == "banner" and o.lay:
+            bx, by, bw, bh = o.lay["btn"]
+            w.send(reg, 1, struct.pack("<iiii", bx, by, bw, bh))
+        w.send(s.sid, 5, struct.pack("<I", reg))  # input region: button only / empty = click-through
+        w.send(reg, 0)
+        s.lsid = w.new_id()
+        w.send(self.lsh, 0, struct.pack("<III", s.lsid, s.sid, o.id) + struct.pack("<I", 3) + self._wl.pstr(NAMESPACE))
+        self.h[s.lsid] = lambda op, b, s=s: self._on_ls(s, op, b)
+        anchor, size, margin = self._placement(o, role)
+        s.want, s.margin = size, margin
+        w.send(s.lsid, 0, struct.pack("<II", *size))
+        w.send(s.lsid, 1, struct.pack("<I", anchor))
+        w.send(s.lsid, 2, struct.pack("<i", -1))   # never reserve space, never move windows
+        w.send(s.lsid, 3, struct.pack("<iiii", *margin))
+        w.send(s.lsid, 4, struct.pack("<I", 0))    # keyboard_interactivity: none
+        w.send(s.sid, 6)
+        o.surfs[role] = s
+        return s
+
+    def _on_frac(self, s, op, body):
+        if op == 0:
+            v = struct.unpack_from("<I", body)[0]
+            if v != s.scale120:
+                s.scale120, s.key = v, None
+
+    def _on_ls(self, s, op, body):
+        if op == 0:
+            serial, cw, ch = struct.unpack_from("<III", body)
+            self.w.send(s.lsid, 6, struct.pack("<I", serial))
+            cw, ch = cw or s.want[0], ch or s.want[1]
+            if (cw, ch) != (s.cw, s.ch) or not s.configured:
+                s.key = None
+            s.cw, s.ch, s.configured = cw, ch, True
+        elif op == 1:  # closed by the compositor
+            s.out.closed += 1
+            if s.out.surfs.get(s.role) is s:
+                del s.out.surfs[s.role]
+            self._destroy_surf(s)
+
+    def _destroy_surf(self, s):
+        w = self.w
+        for oid in (s.sid, s.lsid, s.fs):
+            self.h.pop(oid, None)
+        try:
+            if s.lsid:
+                w.send(s.lsid, 7)
+            for oid in (s.vp, s.fs, s.am):
+                if oid:
+                    w.send(oid, 0)
+            w.send(s.sid, 0)
+        except OSError:
+            pass
+        for b in s.bufs + ([s.blank] if s.blank else []):
+            b.destroy()
+        s.bufs, s.blank = [], None
+
+    def _all_surfs(self):
+        return [s for o in self.outputs.values() for s in o.surfs.values()]
+
+    def _destroy_all(self):
+        for o in self.outputs.values():
+            for s in list(o.surfs.values()):
+                self._destroy_surf(s)
+            o.surfs.clear()
+
+    def _scale(self, s):
+        return s.scale120 or s.out.scale * 120
+
+    def _buf_size(self, s):
+        sc = self._scale(s)
+        if s.fs and s.vp:
+            return buffer_px(s.cw, sc), buffer_px(s.ch, sc), 1
+        k = max(1, int(round(sc / 120.0)))
+        return s.cw * k, s.ch * k, k
+
+    def _free_buf(self, s, bw, bh):
+        for b in list(s.bufs):
+            if not b.busy and (b.w, b.h) != (bw, bh):
+                b.destroy()
+                s.bufs.remove(b)
+        for b in s.bufs:
+            if not b.busy:
+                return b
+        if len(s.bufs) < 2:
+            b = _Buf(self, bw, bh)
+            s.bufs.append(b)
+            return b
+        return None
+
+    def _alpha_req(self, s, a):
+        a = max(0.0, min(1.0, a))
+        self.w.send(s.am, 1, struct.pack("<I", int(a * 0xFFFFFFFF)))
+        s.alpha_sent = a
+
+    def _paint(self, s, draw, key, alpha):
+        import cairo
+        bw, bh, k = self._buf_size(s)
+        b = self._free_buf(s, bw, bh)
+        if b is None:
+            return False
+        ctx = cairo.Context(b.surf)
+        _clear(ctx)
+        ctx.scale(bw / float(s.cw), bh / float(s.ch))
+        draw(ctx)
+        del ctx
+        b.surf.flush()
+        w = self.w
+        if s.vp:
+            w.send(s.vp, 2, struct.pack("<ii", s.cw, s.ch))
+        if self.comp_v >= 3:
+            w.send(s.sid, 8, struct.pack("<i", k))
+        w.send(s.sid, 1, struct.pack("<Iii", b.id, 0, 0))
+        if self.comp_v >= 4:
+            w.send(s.sid, 9, struct.pack("<iiii", 0, 0, bw, bh))
+        else:
+            w.send(s.sid, 2, struct.pack("<iiii", 0, 0, s.cw, s.ch))
+        if s.am:
+            self._alpha_req(s, alpha)
+        w.send(s.sid, 6)
+        b.busy = True
+        s.key = key
+        return True
+
+    def render(self, now):
+        ctl = self.ctl
+        m = ctl.model
+        if m.phase == HIDDEN:
+            if self._all_surfs():
+                self._destroy_all()
+            return
+        if self.capture:
+            return
+        fade = m.fade_alpha(now)
+        balpha = m.border_alpha(now) * fade if self.amm else 1.0
+        color = ctl.color()
+        view = ctl.banner_view(now)
+        vkey = ctl.view_key(view)
+        u = union_rect([o.rect() for o in self._ready_outputs()])
+        live = m.live_ripples(now)
+        for o in self._ready_outputs():
+            if o.lay is None:
+                self._layout_changed()
+            if o.closed > 3:
+                continue  # the compositor keeps closing our surfaces on this output: give up there
+            r = o.rect()
+            for role in SIDES + ("banner",):
+                if role not in o.surfs:
+                    self._create(o, role)
+            mine = []
+            if u:
+                for nx, ny, t0 in live:
+                    gx, gy = from_norm(nx, ny, u)
+                    if r[0] <= gx < r[0] + r[2] and r[1] <= gy < r[1] + r[3]:
+                        mine.append((gx - r[0], gy - r[1], t0))
+            if mine and "ripple" not in o.surfs:
+                self._create(o, "ripple")
+            for role, s in list(o.surfs.items()):
+                if not s.configured:
+                    continue
+                if role in SIDES:
+                    key = ("strip", color, s.cw, s.ch, self._scale(s), r[2], r[3])
+                    alpha = balpha
+                    draw = lambda ctx, role=role, r=r: draw_strip(ctx, role, r[2], r[3], color)  # noqa: E731
+                elif role == "banner":
+                    key = ("banner", vkey, s.cw, s.ch, self._scale(s))
+                    alpha = fade
+                    lay = o.lay
+                    draw = lambda ctx, lay=lay: draw_banner(ctx, lay, view, self.te)  # noqa: E731
+                else:
+                    alpha = fade
+                    if mine:
+                        lx, ly, _t = mine[-1]
+                        sx, sy, _cx, _cy = ripple_origin(lx, ly, r[2], r[3])
+                        items = [(x - sx, y - sy, t0) for x, y, t0 in mine]
+                        # one paint per animation frame: buffer-release events must not drive extra paints
+                        key = ("ripple", int(now * ANIM_FPS))
+                        if s.margin != (sy, 0, 0, sx):
+                            s.margin = (sy, 0, 0, sx)
+                            self.w.send(s.lsid, 3, struct.pack("<iiii", *s.margin))
+                        draw = lambda ctx, items=items: draw_ripple(ctx, items, now, ctl.accent)  # noqa: E731
+                    else:
+                        key = ("ripple-empty",)
+                        draw = _clear
+                if s.key != key:
+                    self._paint(s, draw, key, alpha)
+                elif s.am and (s.alpha_sent is None or abs(s.alpha_sent - alpha) > 1.0 / 128):
+                    self._alpha_req(s, alpha)
+                    self.w.send(s.sid, 6)
+
+    # -- capture handshake
+    def hide_for_capture(self, done):
+        surfs = [s for s in self._all_surfs() if s.configured and s.key is not None]
+        self.capture = True
+        if not surfs:
+            done()
+            return
+        w = self.w
+        now = time.monotonic()
+        st = {"done": done, "need": {"sync", "frame"}, "deadline": now + FRAME_WAIT_S, "t0": now}
+        fcb = w.new_id()
+        w.send(surfs[0].sid, 3, struct.pack("<I", fcb))
+        self.h[fcb] = lambda op, b: self._hide_progress("frame", fcb)
+        for s in surfs:
+            if s.am:
+                self._alpha_req(s, 0.0)
+            else:
+                bw, bh, _k = self._buf_size(s)
+                if s.blank is None or (s.blank.w, s.blank.h) != (bw, bh):
+                    if s.blank:
+                        s.blank.destroy()
+                    s.blank = _Buf(self, bw, bh)   # zero-filled memfd = fully transparent
+                w.send(s.sid, 1, struct.pack("<Iii", s.blank.id, 0, 0))
+                if self.comp_v >= 4:
+                    w.send(s.sid, 9, struct.pack("<iiii", 0, 0, bw, bh))
+                else:
+                    w.send(s.sid, 2, struct.pack("<iiii", 0, 0, s.cw, s.ch))
+                s.key = None   # real content is re-drawn on show
+            w.send(s.sid, 6)
+        scb = w.sync()
+        self.h[scb] = lambda op, b: self._hide_progress("sync", scb)
+        self.pending = st
+
+    def _hide_progress(self, what, oid):
+        self.h.pop(oid, None)
+        if self.pending:
+            self.pending["need"].discard(what)
+            self._hide_check(time.monotonic())
+
+    def _hide_check(self, now):
+        p = self.pending
+        if not p:
+            return
+        if not p["need"] or ("sync" not in p["need"] and now >= p["deadline"]) or now >= p["t0"] + 0.5:
+            self.pending = None
+            self.hide_ms = (now - p["t0"]) * 1000.0
+            p["done"]()
+
+    def show_after_capture(self):
+        self.capture = False
+        if self.pending:      # server gave up waiting; ack anyway so ids stay in step
+            p, self.pending = self.pending, None
+            p["done"]()
+        for s in self._all_surfs():
+            s.alpha_sent = None
+        self.render(time.monotonic())
+
+    def next_wake(self, now):
+        if self.pending:
+            return max(0.0, self.pending["deadline"] - now)
+        return None
+
+    # -- loop
+    def prepare(self, ctl):
+        self.ctl = ctl
+        self._layout_changed()
+
+    def run(self, ctl):
+        self.ctl = ctl
+        self._layout_changed()
+        ctl.update()
+        fd = self.w.fileno()
+        while ctl.running:
+            self._pump()
+            if self.pending:
+                self._hide_check(time.monotonic())
+            timeout = ctl.next_wake()
+            try:
+                r, _, _ = select.select([0, fd], [], [], timeout)
+            except InterruptedError:
+                continue
+            if 0 in r:
+                try:
+                    data = os.read(0, 65536)
+                except OSError:
+                    data = b""
+                ctl.feed(data)
+            if fd in r:
+                try:
+                    self.w.read(0)
+                except EOFError:
+                    raise Unavailable("compositor closed the connection")
+                self._pump()
+            if self.pending:
+                self._hide_check(time.monotonic())
+            ctl.update()
+
+    def close(self):
+        try:
+            self._destroy_all()
+            if self.ptr and self.seat_v >= 3:
+                self.w.send(self.ptr, 1)
+            self.w.roundtrip(lambda *a: None, timeout=1.0)
+        except Exception:  # noqa: BLE001
+            pass
+        self.w.close()
+
+
+# --------------------------------------------------------------------------- GLib-driven backends
+class _GLibLoop:
+    """stdin + timers on a GLib main loop (for the GTK/X11 and notification backends)."""
+    can_alpha = False
+
+    def run(self, ctl):
+        from gi.repository import GLib
+        self.ctl = ctl
+        self.GLib = GLib
+        self.loop = GLib.MainLoop()
+        self._timer = None
+
+        def on_stdin(_fd, cond):
+            try:
+                data = os.read(0, 65536) if cond & GLib.IO_IN else b""
+            except OSError:
+                data = b""
+            ctl.feed(data)
+            self._kick()
+            return ctl.running
+
+        GLib.io_add_watch(0, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, on_stdin)
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig, self._on_signal)
+        self.setup()
+        ctl.update()
+        self._kick()
+        self.loop.run()
+
+    def _on_signal(self):
+        self.ctl.running = False
+        self.loop.quit()
+        return False
+
+    def _kick(self):
+        if not self.ctl.running:
+            self.loop.quit()
+            return
+        if self._timer is not None:
+            self.GLib.source_remove(self._timer)
+        delay = self.ctl.next_wake()
+        self._timer = self.GLib.timeout_add(max(1, int(delay * 1000)), self._on_timer)
+
+    def _on_timer(self):
+        self._timer = None
+        self.ctl.update()
+        self._kick()
+        return False
+
+    def setup(self):
+        pass
+
+
+class GtkOverlay(_GLibLoop):
+    """X11: override-redirect GTK popups with an XShape input region (click-through)."""
+    name = "x11-overlay"
+
+    def __init__(self):
+        os.environ["GDK_BACKEND"] = "x11"
+        try:
+            import gi
+            gi.require_version("Gtk", "3.0")
+            gi.require_version("Gdk", "3.0")
+            from gi.repository import Gdk, Gtk
+        except Exception as e:  # noqa: BLE001
+            raise Unavailable("GTK 3 unavailable: %s" % e)
+        ok = Gtk.init_check(None)
+        ok = ok[0] if isinstance(ok, tuple) else ok
+        if not ok:
+            raise Unavailable("cannot open the X display with GTK")
+        self.Gtk, self.Gdk = Gtk, Gdk
+        import cairo
+        self.cairo = cairo
+        self.disp = Gdk.Display.get_default()
+        if self.disp is None or "X11" not in type(self.disp).__name__:
+            raise Unavailable("GDK did not open an X11 display")
+        self.screen = self.disp.get_default_screen()
+        self.rgba = self.screen.get_rgba_visual()
+        self.argb = bool(self.rgba) and self.screen.is_composited()
+        self.can_alpha = self.argb
+        self.te = TextEngine()
+        self.wins: dict = {}
+        self.mons: list = []
+        self.capture = False
+        self.ctl = None
+        self._keys: dict = {}
+        self._raise_src = None
+
+    def info(self):
+        return {"backend": self.name, "argb": self.argb, "composited": self.screen.is_composited(),
+                "monitors": self.mons}
+
+    def prepare(self, ctl):
+        self.ctl = ctl
+        self._rebuild()
+
+    def setup(self):
+        self.disp.connect("monitor-added", lambda *a: self._rebuild())
+        self.disp.connect("monitor-removed", lambda *a: self._rebuild())
+        self.screen.connect("composited-changed", lambda *a: self._rebuild())
+        self._rebuild()
+        self._raise_src = self.GLib.timeout_add(1500, self._raise_all)
+
+    def _monitors(self):
+        out = []
+        for i in range(self.disp.get_n_monitors()):
+            g = self.disp.get_monitor(i).get_geometry()
+            out.append((g.x, g.y, g.width, g.height))
+        return out
+
+    def _rebuild(self):
+        self.argb = bool(self.rgba) and self.screen.is_composited()
+        self.can_alpha = self.argb
+        if self.ctl is not None:
+            self.ctl.model.fade_s = FADE_S if self.argb else 0.0
+        self._destroy_all()
+        self.mons = self._monitors()
+        u = union_rect(self.mons)
+        self.lays = [self.ctl.measure_banner(self.te, m[2]) for m in self.mons]
+        if u:
+            self.ctl.set_hitboxes([to_norm(hitbox_rect(m, lay, position()), u) for m, lay in zip(self.mons, self.lays)])
+        self.ctl.update()
+        return False
+
+    def _T(self):
+        return BORDER_T if self.argb else OPAQUE_T
+
+    def _geom(self, mi, role):
+        x, y, W, H = self.mons[mi]
+        if role in SIDES:
+            sx, sy, sw, sh = strip_rect(role, W, H, self._T())
+            return x + sx, y + sy, sw, sh
+        lay = self.lays[mi]
+        bx, by = banner_origin(W, H, lay["w"], lay["h"], position())
+        return x + bx, y + by, lay["w"], lay["h"]
+
+    def _mk(self, mi, role):
+        Gtk, Gdk, cairo = self.Gtk, self.Gdk, self.cairo
+        win = Gtk.Window(type=Gtk.WindowType.POPUP)
+        win.set_app_paintable(True)
+        win.set_decorated(False)
+        win.set_accept_focus(False)
+        if self.argb:
+            win.set_visual(self.rgba)
+        if role == "ripple":
+            x, y, w, h = self.mons[mi][0], self.mons[mi][1], RIPPLE_SIZE, RIPPLE_SIZE
+        else:
+            x, y, w, h = self._geom(mi, role)
+        win.set_default_size(w, h)
+        win.resize(w, h)
+        win.move(x, y)
+        win.connect("draw", self._on_draw, mi, role)
+        if role == "banner":
+            win.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
+                           | Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK
+                           | Gdk.EventMask.POINTER_MOTION_MASK)
+            win.connect("button-press-event", self._on_button, mi, True)
+            win.connect("button-release-event", self._on_button, mi, False)
+            win.connect("motion-notify-event", self._on_motion, mi)
+            win.connect("leave-notify-event", self._on_leave)
+        win.realize()
+        if role == "banner":
+            bx, by, bw, bh = self.lays[mi]["btn"]
+            win.input_shape_combine_region(cairo.Region(cairo.RectangleInt(bx, by, bw, bh)))
+            try:
+                win.get_window().set_cursor(Gdk.Cursor.new_from_name(self.disp, "pointer"))
+            except Exception:  # noqa: BLE001
+                pass
+            if not self.argb:
+                win.shape_combine_region(cairo.Region([cairo.RectangleInt(*r) for r in pill_rects(w, h)]))
+        else:
+            win.input_shape_combine_region(cairo.Region())   # empty: every click passes through
+        win.size = (w, h)
+        self.wins[(mi, role)] = win
+        return win
+
+    def _in_btn(self, mi, x, y):
+        bx, by, bw, bh = self.lays[mi]["btn"]
+        return bx - 2 <= x <= bx + bw + 2 and by - 2 <= y <= by + bh + 2
+
+    def _on_button(self, _w, ev, mi, down):
+        if ev.button != 1:
+            return True
+        if down and self._in_btn(mi, ev.x, ev.y):
+            self.ctl.on_press()
+        elif not down:
+            self.ctl.on_release()
+        self._kick()
+        return True
+
+    def _on_leave(self, *_a):
+        self.ctl.on_hover(False)
+        self.ctl.on_release()
+        self._kick()
+        return False
+
+    def _on_motion(self, _w, ev, mi):
+        inside = self._in_btn(mi, ev.x, ev.y)
+        self.ctl.on_hover(inside)
+        if not inside and self.ctl.model.hold_t0 is not None:
+            self.ctl.on_release()
+        self._kick()
+        return True
+
+    def _on_draw(self, win, ctx, mi, role):
+        now = time.monotonic()
+        m = self.ctl.model
+        x, y, W, H = self.mons[mi]
+        fade = m.fade_alpha(now) if self.argb else 1.0
+        if role in SIDES:
+            if self.argb:
+                draw_strip(ctx, role, W, H, self.ctl.color(), m.border_alpha(now) * fade, BORDER_T)
+            else:
+                w, h = win.size
+                draw_strip_opaque(ctx, w, h, self.ctl.color(), role)
+        elif role == "banner":
+            if self.argb and fade < 1.0:
+                ctx.push_group()
+                draw_banner(ctx, self.lays[mi], self.ctl.banner_view(now), self.te)
+                ctx.pop_group_to_source()
+                ctx.paint_with_alpha(fade)
+            else:
+                draw_banner(ctx, self.lays[mi], self.ctl.banner_view(now), self.te, opaque=not self.argb)
+        else:
+            items = getattr(win, "items", [])
+            if self.argb:
+                draw_ripple(ctx, items, now, self.ctl.accent)
+            else:
+                acc = self.ctl.accent
+                ctx.set_source_rgb(*acc)
+                ctx.paint()
+        return True
+
+    def _destroy_all(self):
+        for win in self.wins.values():
+            win.destroy()
+        self.wins.clear()
+        self._keys.clear()
+
+    def _raise_all(self):
+        if not self.capture:
+            for win in self.wins.values():
+                gw = win.get_window()
+                if gw is not None and win.get_visible():
+                    gw.raise_()
+        return True
+
+    def render(self, now):
+        m = self.ctl.model
+        if m.phase == HIDDEN:
+            if self.wins:
+                self._destroy_all()
+            return
+        if self.capture or not self.mons:
+            return
+        u = union_rect(self.mons)
+        live = m.live_ripples(now)
+        for mi, r in enumerate(self.mons):
+            for role in SIDES + ("banner",):
+                win = self.wins.get((mi, role)) or self._mk(mi, role)
+                if not win.get_visible():
+                    win.show()
+                    win.get_window().raise_()
+                if role in SIDES:
+                    key = (self.ctl.color(), round(m.border_alpha(now) * m.fade_alpha(now), 2) if self.argb else 1)
+                else:
+                    key = (self.ctl.view_key(self.ctl.banner_view(now)), round(m.fade_alpha(now), 2) if self.argb else 1)
+                if self._keys.get((mi, role)) != key:
+                    self._keys[(mi, role)] = key
+                    win.queue_draw()
+            mine = []
+            for nx, ny, t0 in live:
+                gx, gy = from_norm(nx, ny, u)
+                if r[0] <= gx < r[0] + r[2] and r[1] <= gy < r[1] + r[3]:
+                    mine.append((gx - r[0], gy - r[1], t0))
+            rw = self.wins.get((mi, "ripple"))
+            if mine:
+                rw = rw or self._mk(mi, "ripple")
+                lx, ly, _t = mine[-1]
+                sx, sy, cx, cy = ripple_origin(lx, ly, r[2], r[3])
+                rw.move(r[0] + sx, r[1] + sy)
+                rw.items = [(x - sx, y - sy, t0) for x, y, t0 in mine]
+                if not self.argb:
+                    p = min(0.999, max(0.0, (now - mine[-1][2]) / RIPPLE_S))
+                    rad = 6 + (1 - (1 - p) ** 3) * (RIPPLE_SIZE / 2.0 - 8)
+                    rects = ring_rects(cx, cy, rad, rad - 3) or [(0, 0, 1, 1)]
+                    rw.shape_combine_region(self.cairo.Region([self.cairo.RectangleInt(*q) for q in rects]))
+                if not rw.get_visible():
+                    rw.show()
+                rw.get_window().raise_()
+                rw.queue_draw()
+            elif rw is not None and rw.get_visible():
+                rw.hide()
+
+    def hide_for_capture(self, done):
+        self.capture = True
+        vis = [w for w in self.wins.values() if w.get_visible()]
+        if not vis:
+            done()
+            return
+        for w in vis:
+            w.hide()
+        self.disp.flush()
+        self.disp.sync()
+        self.GLib.timeout_add(int(X11_SETTLE_S * 1000), lambda: (done(), False)[1])
+
+    def show_after_capture(self):
+        self.capture = False
+        self._keys.clear()
+        self.render(time.monotonic())
+
+    def close(self):
+        self._destroy_all()
+        try:
+            self.disp.flush()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+class NotifyIndicator(_GLibLoop):
+    """Desktop notification fallback (no overlay possible).  `bus` may be injected for tests."""
+    name = "notification"
+    min_idle_s = NOTIFY_MIN_IDLE_S
+    BUS = "org.freedesktop.Notifications"
+    PATH = "/org/freedesktop/Notifications"
+
+    def __init__(self, bus=None):
+        try:
+            import gi
+            gi.require_version("Gio", "2.0")
+            from gi.repository import Gio, GLib
+        except Exception as e:  # noqa: BLE001
+            raise Unavailable("PyGObject unavailable: %s" % e)
+        self.Gio, self.GLib = Gio, GLib
+        try:
+            self.bus = bus or Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            caps = self._call("GetCapabilities", None)[0]
+        except Exception as e:  # noqa: BLE001
+            raise Unavailable("no notification daemon on the session bus: %s" % e)
+        self.caps = list(caps)
+        self.has_actions = "actions" in self.caps
+        self.nid = 0
+        self.shown = None
+        self.dismissed = None
+        self.ctl = None
+        self.capture = False
+        self.bus.signal_subscribe(self.BUS, self.BUS, "ActionInvoked", self.PATH, None, 0, self._on_signal_cb)
+        self.bus.signal_subscribe(self.BUS, self.BUS, "NotificationClosed", self.PATH, None, 0, self._on_signal_cb)
+
+    def info(self):
+        return {"backend": self.name, "capabilities": self.caps, "stop_action": self.has_actions,
+                "note": "no overlay is possible here; the notification may appear in screenshots"}
+
+    def _call(self, method, params, timeout=2000):
+        r = self.bus.call_sync(self.BUS, self.PATH, self.BUS, method, params, None, 0, timeout, None)
+        return r.unpack() if r is not None else ()
+
+    def _on_signal_cb(self, _conn, _sender, _path, _iface, signal_name, params, *_ud):
+        args = params.unpack() if hasattr(params, "unpack") else tuple(params)
+        self.on_signal(signal_name, args)
+
+    def on_signal(self, name, args):
+        if name == "ActionInvoked":
+            nid, key = args[0], args[1]
+            if nid == self.nid and key == "stop" and self.ctl is not None:
+                self.ctl.user_stop()
+        elif name == "NotificationClosed":
+            nid = args[0]
+            reason = args[1] if len(args) > 1 else 0
+            if nid == self.nid:
+                if reason == 2:        # dismissed by the user: don't nag until the state changes
+                    self.dismissed = self.shown
+                self.shown = None
+
+    def want(self):
+        m = self.ctl.model
+        if m.phase in (HIDDEN, FADING):
+            return None
+        if m.phase == STOPPED:
+            return ("stopped", m.reason)
+        return ("active",)
+
+    def render(self, now):
+        want = self.want()
+        if want is None:
+            self.dismissed = None   # a new session may notify again
+        if want == self.shown:
+            return
+        GLib = self.GLib
+        if want is None:
+            if self.nid and self.shown is not None:
+                try:
+                    self._call("CloseNotification", GLib.Variant("(u)", (self.nid,)))
+                except Exception:  # noqa: BLE001
+                    pass
+            self.shown, self.dismissed = None, None
+            return
+        if want == self.dismissed:
+            return
+        S = self.ctl.S
+        stop = self.ctl.stop_path
+        if want[0] == "active":
+            summary, body = S["notify_summary"], S["notify_body"].format(stop=stop)
+            actions = ["stop", S["stop"]] if self.has_actions else []
+        else:
+            summary = S["notify_stopped"] if want[1] != "env" else S["disabled"]
+            body = S["notify_stopped_body"].format(stop=stop) if want[1] != "env" else ""
+            actions = []
+        hints = {"urgency": GLib.Variant("y", 2), "resident": GLib.Variant("b", True),
+                 "category": GLib.Variant("s", "device")}
+        params = GLib.Variant("(susssasa{sv}i)", ("Steel Hand", self.nid, "input-mouse", summary, body,
+                                                  actions, hints, 0))
+        try:
+            self.nid = self._call("Notify", params)[0]
+            self.shown = want
+        except Exception as e:  # noqa: BLE001
+            self.ctl.emit({"t": "error", "msg": "Notify failed: %s" % e})
+            self.shown = want   # do not retry in a tight loop
+
+    def hide_for_capture(self, done):
+        done()   # a notification cannot be hidden from a capture without flashing it
+
+    def show_after_capture(self):
+        pass
+
+    def close(self):
+        if self.nid and self.shown is not None:
+            try:
+                self._call("CloseNotification", self.GLib.Variant("(u)", (self.nid,)), timeout=500)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+# --------------------------------------------------------------------------- helper entry point
+def _set_pdeathsig():
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(1, int(signal.SIGTERM), 0, 0, 0)  # PR_SET_PDEATHSIG
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _session():
+    try:
+        from . import env
+        return env.session_type()
+    except Exception:  # noqa: BLE001
+        return "tty"
+
+
+def candidates(backend: str = "auto", session: str | None = None) -> list:
+    if backend != "auto":
+        return [backend]   # explicit choice (unknown names fail in make_backend)
+    if mode() == "notify":
+        return ["notify"]
+    session = session or _session()
+    if session == "wayland":
+        return ["wayland", "notify"]
+    if session == "x11":
+        return ["x11", "notify"]
+    return ["notify"]
+
+
+def make_backend(name):
+    if name == "wayland":
+        return WlOverlay()
+    if name == "x11":
+        return GtkOverlay()
+    if name == "notify":
+        return NotifyIndicator()
+    if name == "fake":
+        from . import _fakes
+        return _fakes.FakeIndicatorBackend()
+    raise Unavailable("unknown backend %r" % name)
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+
+    def opt(name, default=None):
+        if name in argv:
+            i = argv.index(name)
+            if i + 1 < len(argv):
+                return argv[i + 1]
+        return default
+
+    parent = opt("--parent")
+    parent = int(parent) if parent and parent.isdigit() else None
+    _set_pdeathsig()
+    if parent and os.getppid() != parent:
+        return 0   # the server died before we even started
+    out_fd = os.dup(1)
+    os.dup2(2, 1)          # nothing but protocol lines may reach the server
+    sys.stdout = sys.stderr
+
+    def on_term(signum, frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+    signal.signal(signal.SIGHUP, on_term)
+    ctl = Controller(out_fd=out_fd, stop_path=opt("--stop-file"), parent=parent)
+    failures = {}
+    backend = None
+    for name in candidates(opt("--backend", "auto")):
+        try:
+            backend = make_backend(name)
+            break
+        except Exception as e:  # noqa: BLE001
+            failures[name] = "%s: %s" % (type(e).__name__, e)
+    if backend is None:
+        ctl.emit({"t": "error", "msg": "no indicator backend works here", "failures": failures})
+        return 2
+    backend.ctl = ctl
+    ctl.attach(backend)
+    prep = getattr(backend, "prepare", None)
+    if prep:
+        try:
+            prep(ctl)   # reports hit-boxes before "ready", so the server never acts without them
+        except Exception as e:  # noqa: BLE001
+            ctl.emit({"t": "error", "msg": "prepare: %s: %s" % (type(e).__name__, e)})
+    try:
+        info = backend.info()
+    except Exception as e:  # noqa: BLE001
+        info = {"error": str(e)}
+    ctl.emit({"t": "ready", "backend": backend.name, "info": info, "failures": failures})
+    rc = 0
+    try:
+        backend.run(ctl)
+    except SystemExit:
+        pass
+    except Exception as e:  # noqa: BLE001
+        ctl.emit({"t": "error", "msg": "%s crashed: %s: %s" % (backend.name, type(e).__name__, e)})
+        rc = 3
+    finally:
+        try:
+            backend.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return rc
+
+
+# --------------------------------------------------------------------------- server-side client
+class Client:
+    """Owns one helper process.  Thread-safe enough for the single-threaded server plus the
+    reader thread it starts."""
+
+    def __init__(self, backend="auto", stop_path=None, log_path=None, env=None, python=None, on_event=None):
+        """``on_event(t)``: called from the reader thread for every helper event that is not part of
+        the request/ack plumbing (e.g. "user_stop" the instant the human clicks Stop)."""
+        self.on_event = on_event
+        self.backend_req = backend
+        self.stop_path = stop_path or default_stop_path()
+        self.log_path = log_path
+        self.env = env
+        self.python = python or sys.executable
+        self.proc = None
+        self.backend = None
+        self.info: dict = {}
+        self.failures: dict = {}
+        self.hitboxes: list = []
+        self.errors: list = []
+        self.events: list = []
+        self.last_hide_ms = None
+        self.hide_stats: list = []
+        self._cv = threading.Condition()
+        self._ready = False
+        self._dead = False
+        self._acked: set = set()
+        self._seq = 0
+        self._wlock = threading.Lock()
+        self.started_at = None
+        self.stuck = False
+
+    @property
+    def alive(self) -> bool:
+        return self.proc is not None and not self._dead and self.proc.poll() is None
+
+    def start(self, timeout=STARTUP_TIMEOUT_S) -> bool:
+        pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        env = dict(self.env if self.env is not None else os.environ)
+        env["PYTHONPATH"] = pkg_parent + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+        argv = [self.python, "-m", "steelhand.indicator", "--backend", self.backend_req,
+                "--parent", str(os.getpid()), "--stop-file", self.stop_path]
+        err = subprocess.DEVNULL
+        logf = None
+        if self.log_path:
+            logf = open_private_log(self.log_path, LOG_MAX_BYTES)
+            if logf is not None:
+                err = logf
+        try:
+            self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
+                                         env=env, cwd="/", close_fds=True)
+        except OSError as e:
+            self.errors.append("spawn failed: %s" % e)
+            return False
+        finally:
+            if logf:
+                logf.close()
+        try:
+            os.set_blocking(self.proc.stdin.fileno(), False)   # send() must never block the server
+        except (OSError, ValueError):
+            pass
+        self.started_at = time.monotonic()
+        threading.Thread(target=self._reader, name="indicator-reader", daemon=True).start()
+        deadline = time.monotonic() + timeout
+        with self._cv:
+            while not self._ready and not self._dead:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self._cv.wait(left)
+            ok = self._ready and not self._dead
+        if not ok:
+            self.errors.append("helper did not become ready (%s)" % ("exited" if self._dead else "timeout"))
+            self.close(timeout=0.5)
+        return ok
+
+    def _reader(self):
+        try:
+            for line in self.proc.stdout:
+                m = parse_message(line)
+                if m is None:
+                    continue
+                t = m["t"]
+                with self._cv:
+                    if t == "ready":
+                        self.backend, self.info = m.get("backend"), m.get("info") or {}
+                        self.failures = m.get("failures") or {}
+                        self._ready = True
+                    elif t == "hitbox":
+                        boxes = m.get("boxes")
+                        if isinstance(boxes, list):
+                            self.hitboxes = [b for b in boxes if isinstance(b, list) and len(b) == 4
+                                             and all(isinstance(v, (int, float)) for v in b)]
+                    elif t == "hidden":
+                        self._acked.add(m.get("id"))
+                    elif t == "error":
+                        self.errors.append(str(m.get("msg"))[:300])
+                        if m.get("failures"):
+                            self.failures = m["failures"]
+                    else:
+                        self.events.append(t)
+                        del self.events[:-50]
+                    self._cv.notify_all()
+                if t not in ("ready", "hitbox", "hidden", "error", "pong") and self.on_event is not None:
+                    try:
+                        self.on_event(t)
+                    except Exception:  # noqa: BLE001 - never kill the reader
+                        pass
+        except (OSError, ValueError):
+            pass
+        finally:
+            with self._cv:
+                self._dead = True
+                self._cv.notify_all()
+
+    def send(self, obj, timeout=SEND_TIMEOUT_S) -> bool:
+        """Write one command without ever blocking for long: the pipe is non-blocking; if the
+        helper stops reading (stalled compositor, hung helper) and the line cannot be written
+        within ``timeout``, the helper is treated as dead and killed (the server respawns one
+        per its policy)."""
+        if not self.alive:
+            return False
+        data = memoryview((json.dumps(obj, separators=(",", ":")) + "\n").encode())
+        try:
+            with self._wlock:
+                fd = self.proc.stdin.fileno()
+                deadline = time.monotonic() + timeout
+                while data:
+                    try:
+                        n = os.write(fd, data)
+                        data = data[n:]
+                    except BlockingIOError:
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            self._stuck()
+                            return False
+                        select.select([], [fd], [], min(left, 0.05))
+            return True
+        except (OSError, ValueError):
+            with self._cv:
+                self._dead = True
+                self._cv.notify_all()
+            return False
+
+    def _stuck(self):
+        self.stuck = True
+        self.errors.append("helper stopped reading its commands (pipe full): killed")
+        with self._cv:
+            self._dead = True
+            self._cv.notify_all()
+        try:
+            self.proc.kill()
+        except OSError:
+            pass
+
+    @contextlib.contextmanager
+    def hidden(self, timeout=HIDE_TIMEOUT_S):
+        """Hide the overlay for a capture: yields True if the helper confirmed in time."""
+        if not self.alive:
+            yield False
+            return
+        with self._cv:
+            self._seq += 1
+            sid = self._seq
+        t0 = time.monotonic()
+        ok = False
+        if self.send({"t": "hide", "id": sid}):
+            deadline = t0 + timeout
+            with self._cv:
+                while sid not in self._acked and not self._dead:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    self._cv.wait(left)
+                ok = sid in self._acked
+                self._acked.discard(sid)
+        self.last_hide_ms = (time.monotonic() - t0) * 1000.0
+        self.hide_stats.append(round(self.last_hide_ms, 2))
+        del self.hide_stats[:-100]
+        try:
+            yield ok
+        finally:
+            self.send({"t": "show", "id": sid})
+            with self._cv:
+                self._acked.discard(sid)
+
+    def close(self, timeout=1.0):
+        p = self.proc
+        if p is None:
+            return
+        self.send({"t": "quit"})
+        try:
+            p.stdin.close()
+        except OSError:
+            pass
+        try:
+            p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            try:
+                p.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+        try:
+            p.stdout.close()
+        except OSError:
+            pass
+        with self._cv:
+            self._dead = True
+            self._cv.notify_all()
+
+
+def open_private_log(path, max_bytes):
+    """Open a log file for appending, created 0600 (an existing one is chmod-ed 0600), after
+    rotating it to <path>.1 once it is larger than max_bytes.  None if impossible."""
+    try:
+        os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+        try:
+            if os.path.getsize(path) > max_bytes:
+                os.replace(path, path + ".1")
+        except OSError:
+            pass
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        return os.fdopen(fd, "ab")
+    except OSError:
+        return None
+
+
+def pycairo_problem():
+    """None if pycairo imports, else why (the overlay backends need it)."""
+    try:
+        import cairo  # noqa: F401
+        return None
+    except Exception as e:  # noqa: BLE001
+        return "%s: %s" % (type(e).__name__, e)
+
+
+# --------------------------------------------------------------------------- diagnostics
+def backend_info() -> dict:
+    """What the indicator would use here and why (never draws anything)."""
+    info = {"mode": mode(), "idle_s": idle_seconds(), "position": position(), "lang": lang(),
+            "color": _hex(accent()), "session_type": _session(),
+            "capture_cleanliness": "hide -> ack -> capture -> show handshake (hard timeout %d ms)"
+                                   % int(HIDE_TIMEOUT_S * 1000)}
+    if info["mode"] == "off":
+        info["backend"] = "disabled"
+        info["note"] = "STEELHAND_INDICATOR=off: the human gets NO on-screen sign of AI control"
+        return info
+    probes = {}
+    order = candidates()
+    cairo_err = pycairo_problem()
+    info["pycairo"] = cairo_err is None
+    for name in order:
+        try:
+            if name in ("wayland", "x11") and cairo_err:
+                probes[name] = {"ok": False, "missing": ["pycairo (python3-cairo / python3-gi-cairo)"],
+                                "error": "pycairo is not installed: " + cairo_err}
+                continue
+            if name == "wayland":
+                from . import _wl
+                w = _wl.Wl()
+                try:
+                    g = w.globals
+                    missing = [i for i in ("wl_compositor", "wl_shm", "zwlr_layer_shell_v1") if i not in g]
+                    probes[name] = {"ok": not missing, "missing": missing,
+                                    "outputs": sum(1 for _n, i, _v in w.global_list if i == "wl_output"),
+                                    "fractional_scale": "wp_fractional_scale_manager_v1" in g and "wp_viewporter" in g,
+                                    "alpha_modifier (pulse/fade)": "wp_alpha_modifier_v1" in g}
+                finally:
+                    w.close()
+            elif name == "x11":
+                from . import env
+                import importlib.util
+                probes[name] = {"ok": bool(env.x11_display()) and importlib.util.find_spec("gi") is not None,
+                                "display": env.x11_display()}
+            elif name == "notify":
+                import gi
+                gi.require_version("Gio", "2.0")
+                from gi.repository import Gio
+                bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+                r = bus.call_sync(NotifyIndicator.BUS, NotifyIndicator.PATH, NotifyIndicator.BUS, "GetCapabilities",
+                                  None, None, 0, 1000, None)
+                caps = list(r.unpack()[0])
+                probes[name] = {"ok": True, "capabilities": caps, "stop_action": "actions" in caps}
+        except Exception as e:  # noqa: BLE001
+            probes[name] = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+    info["probes"] = probes
+    chosen = next((n for n in order if probes.get(n, {}).get("ok")), None)
+    info["backend"] = {"wayland": WlOverlay.name, "x11": GtkOverlay.name, "notify": NotifyIndicator.name,
+                       None: "none"}[chosen]
+    if cairo_err and any(n in ("wayland", "x11") for n in order):
+        info["overlay_unavailable"] = ("pycairo is NOT installed, so the on-screen overlay (glowing border "
+                                       "+ Stop button) is unavailable; install python3-cairo (Debian/Ubuntu: "
+                                       "python3-cairo / python3-gi-cairo, Fedora: python3-cairo, Arch: "
+                                       "python-cairo)")
+    if chosen == "notify":
+        info["note"] = ("no overlay possible in this session: a desktop notification is shown instead "
+                        "(it may appear in screenshots; Stop is a notification action if the daemon supports actions)")
+    elif chosen is None:
+        info["note"] = "no indicator backend works here: the human gets no on-screen sign of AI control"
+    return info
+
+
+if __name__ == "__main__":
+    sys.exit(main())
