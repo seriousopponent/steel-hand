@@ -448,8 +448,8 @@ input and prints `RESULT: OK` or `PROBLEMS FOUND`:
   desktop was in use, and their cause has not been established.
 - Clients: used end to end from Claude Code and from inside Claude Desktop (screenshot, window
   list and focus, click, typing, clipboard, `expect_window`, focus warning, a pointer move across
-  two monitors). The Codex / ChatGPT desktop registration is written by the installer but has not
-  been exercised from that client.
+  two monitors). From the ChatGPT desktop app (Codex) only one call was exercised: it started the server and
+  took a screenshot of both monitors; input actions have not been driven from that client.
 - GNOME on Wayland: no window list, no `focus_window`, notification instead of overlay, no real
   cursor position. `focus_window` is implemented for X11 window managers, COSMIC and wlroots compositors that
   offer wlr foreign-toplevel; KDE Plasma and Weston on Wayland have no focus protocol for it.

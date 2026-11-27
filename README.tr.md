@@ -454,8 +454,8 @@ denetler ve `RESULT: OK` ya da `PROBLEMS FOUND` yazar:
   testi başarısız olmuş ve nedeni belirlenmemiştir.
 - İstemciler: Claude Code'dan ve Claude Desktop'ın içinden uçtan uca kullanılmıştır (ekran görüntüsü,
   pencere listesi ve odak, tıklama, yazma, pano, `expect_window`, odak uyarısı, iki monitör arasında
-  işaretçi hareketi). Codex / ChatGPT masaüstü kaydı kurulum betiğince yazılır ama o istemciden
-  denenmemiştir.
+  işaretçi hareketi). ChatGPT masaüstü uygulamasından (Codex) yalnızca tek bir çağrı denenmiştir: sunucuyu başlatıp
+  iki monitörün ekran görüntüsünü almıştır; o istemciden girdi eylemleri sürülmemiştir.
 - Wayland üzerinde GNOME: pencere listesi yok, `focus_window` yok, kaplama yerine bildirim, gerçek
   imleç konumu yok. `focus_window` X11 pencere yöneticileri, COSMIC ve wlr foreign-toplevel sunan wlroots
   bileşikleri için uygulanmıştır; Wayland üzerinde KDE Plasma ve Weston'da bunun için bir odak protokolü yoktur.
