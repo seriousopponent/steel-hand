@@ -131,8 +131,8 @@ have not been run on a real desktop of that kind.
 | COSMIC (Wayland), Pop!_OS 24.04 | uinput | portal, cosmic-screenshot, grim | list and focus | verified (live) |
 | X11, tested in a nested Xwayland server | XTEST | native Xlib | list (EWMH / XQueryTree) | verified in the nested X server: native screenshot, window list, clipboard, XTEST input |
 | GNOME (Wayland) | uinput | portal, gnome-screenshot, gnome-shell | list and focus with the optional GNOME Shell extension (`./install.sh --gnome-extension`); not available without it | verified in a full Fedora 45 session (GNOME Shell / Mutter 51, headless VM): portal screenshot after GNOME's one-time "Allow apps to take screenshots" dialog (until it is answered the first call times out after 30 s), pointer within 0.5 screenshot px, clicks, scroll, drag, typing with tr and us+de (active layout from GNOME input sources), clipboard, notification with a working Stop action, kill switch; with the extension: window list, focus (also un-minimises) and the real cursor position on 1 and 3 monitors; also in a full GNOME 46 session (Ubuntu 24.04) with the extension, three monitors; the extension was run on 46 and 51, 47 to 50 are declared but not run |
-| KDE Plasma (Wayland) | uinput | portal, spectacle, grim | list and focus through KWin scripting (nothing is installed; each script is unloaded after use) | verified in a full Fedora 45 session (Plasma / KWin 6.8.1, VM): portal and spectacle screenshots, pointer within 0.5 px, tr+us typing (active layout from KDE D-Bus), clipboard via data-control, overlay with Stop (a human click halted typing in 17 ms), PyQt6 test window, window list, focus by query and by id (also un-minimises), real cursor position within 0.7 px on 1 and 3 monitors; the same on Plasma 5.27.5 (Debian 12) as a full Wayland session, where clicking Stop takes keyboard focus from the active window; also on KWin 5.27 running nested |
-| wlroots: sway, Hyprland, river, labwc, Wayfire, niri | uinput | grim, portal | list (`ext_foreign_toplevel_list_v1` or wlr foreign-toplevel); focus via wlr foreign-toplevel `activate` (un-minimises first) | everything (screenshot, input at scale 1 and 1.5, typing with us/tr/de keymaps, clipboard, window list and focus, overlay and Stop button) verified on real sway, labwc and Wayfire 0.8 running nested (Ubuntu noble packages), including two-output layouts (side by side, stacked, scales 1 and 1.5, rotated, negative and offset origin); also verified in full sessions in VMs: Sway 1.12 (Fedora spin, three monitors) and labwc 0.20; LXQt on Miriway (screenshots through the built-in `ext-image-copy-capture` path, no grim needed); Hyprland 0.57 (three monitors, real cursor position), niri 26.04 (three monitors; needs a GPU render node; no real cursor position) and river-classic 0.3.18 (one monitor; several monitors are refused because river opens every calibration window on the focused output) on Arch; river 0.5 needs a separate window-manager program and was run for doctor and screenshot only |
+| KDE Plasma (Wayland) | uinput | portal, spectacle, grim | list and focus through KWin scripting (nothing is installed; each script is unloaded after use) | verified in a full Fedora 45 session (Plasma / KWin 6.8.1, VM): portal and spectacle screenshots, pointer within 0.5 px, tr+us typing (active layout from KDE D-Bus), clipboard via data-control, overlay with Stop (a human click halted typing in 17 ms), PyQt6 test window, window list, focus by query and by id (also un-minimises), real cursor position within 0.7 px on 1 and 3 monitors; the same on Plasma 5.27.5 (Debian 12) as a full Wayland session, where clicking Stop briefly activates the indicator and focus is handed straight back; also on KWin 5.27 running nested |
+| wlroots: sway, Hyprland, river, labwc, Wayfire, niri | uinput | grim, portal | list (`ext_foreign_toplevel_list_v1` or wlr foreign-toplevel); focus via wlr foreign-toplevel `activate` (un-minimises first) | everything (screenshot, input at scale 1 and 1.5, typing with us/tr/de keymaps, clipboard, window list and focus, overlay and Stop button) verified on real sway, labwc and Wayfire 0.8 running nested (Ubuntu noble packages), including two-output layouts (side by side, stacked, scales 1 and 1.5, rotated, negative and offset origin); also verified in full sessions in VMs: Sway 1.12 (Fedora spin, three monitors) and labwc 0.20; LXQt on Miriway (screenshots through the built-in `ext-image-copy-capture` path, no grim needed); Hyprland 0.57 (three monitors, real cursor position), niri 26.04 (three monitors; needs a GPU render node; no real cursor position) and river-classic 0.3.18 (two and three monitors; calibration windows are placed per output with `riverctl focus-output`) on Arch; river 0.5 needs a separate window-manager program and was run for doctor and screenshot only |
 | X11 on real desktops (GNOME, KDE, Xfce, Cinnamon, MATE, LXQt, i3, ...) | uinput, or XTEST fallback | native Xlib, import, scrot, maim, xfce4-screenshooter, portal | list and focus (EWMH) | verified on Fedora 45 Xfce 4.20 / Xorg 21.1 with LightDM (VM): native screenshot, uinput and XTEST pointer and typing (tr+us), window list and focus by id, clipboard up to 1.6 MB, overlay with Stop, start from a stripped environment; the same on MATE and Cinnamon (Fedora 45 spins, Turkish layout, three monitors, Stop); Plasma 5.27.5 on X11 (Debian 12), GNOME 46 on Xorg (Ubuntu 24.04), i3 4.25 and Openbox 3.6 started with startx, each with three monitors and Stop; other X11 desktops and window managers have not been run |
 
 GNOME on Wayland specifics: the indicator is a notification instead of an overlay. Mutter gives
@@ -472,8 +472,8 @@ input and prints `RESULT: OK` or `PROBLEMS FOUND`:
   Full desktop sessions were run in headless virtual machines from the Fedora 45 live images: GNOME 51,
   Plasma 6.8.1, Xfce 4.20, MATE and Cinnamon on Xorg, Sway 1.12, labwc 0.20 and LXQt on Miriway (see
   the table). Also run: Plasma 5.27.5 on X11 and Wayland (Debian 12), GNOME 46 on Xorg and Wayland (Ubuntu
-  24.04), Hyprland, niri, river-classic, i3 and Openbox (Arch). Not run: real GNOME, KDE or X11 hardware,
-  scale factors of 1.25 and 2.0 on GNOME and KDE, GNOME 43 and GNOME 47 to 50. The whole nested real-input suite (sway, labwc, Wayfire, KWin, gnome-shell, Mutter,
+  24.04), Hyprland, niri, river-classic, i3 and Openbox (Arch). GNOME 51 and Plasma 6.8 were also run at
+  scale 1.25, 2.0 and mixed 2.0 + 1.0. Not run: real GNOME, KDE or X11 hardware, GNOME 43 and GNOME 47 to 50. The whole nested real-input suite (sway, labwc, Wayfire, KWin, gnome-shell, Mutter,
   Weston; 374 tests, 25 more skipped where a nested session has no screenshot backend) last passed
   on the current code with the host desktop idle; it cannot run while the host is in use.
 - Clients: used end to end from Claude Code and from inside Claude Desktop (screenshot, window
@@ -497,16 +497,22 @@ input and prints `RESULT: OK` or `PROBLEMS FOUND`:
   with uinput whole notches go through XTEST and every other scroll starts with a 1/120-notch
   lead-in. Fractions of a notch then reach GTK3 on X11 exactly; GTK4 and Qt get the amount plus that
   1/120. GTK3 on native Wayland only receives whole notches (the compositor rounds its running
-  total). The result text says what was really sent.
-- On X11 without a desktop environment (i3, Openbox with startx) the virtual keyboard gets the X
-  server's default layout (`setxkbmap` only changes existing devices; use `localectl set-x11-keymap`).
-  Text in other layouts is still typed through the clipboard, but a key combination with such a
-  character is refused. On river the active layout cannot be read, with the same effect.
+  total). niri and KWin (Plasma 6.8) pass fractions on scaled to whole-notch apps; Hyprland rounds them
+  up to whole notches, so the lead-in is counted as part of the amount there. The result text says
+  what was really sent.
+- On X11 without a desktop that configures new keyboards (i3, Openbox with startx) Steel Hand gives
+  its own virtual keyboard the keymap of your keyboard (`xkbcomp -i`, needs `xkbcomp`); your devices
+  are not touched. On river-classic the active layout cannot be read (river offers no way to query
+  it), so with several layouts a key combination with a layout-specific character is refused and
+  such text goes through the clipboard.
 - The X11 overlay needs `python3-gi-cairo` on Debian and Ubuntu; without it the indicator falls back to
   the notification with Stop, and the doctor and the installer say so.
-- On Plasma 5.27 X11 the automatic calibration failed twice right after monitors were added and then
-  passed three times; the cause is not known. A failed calibration refuses pointer actions, it never
-  clicks in the wrong place.
+- On Plasma, KScreen's "new display" popup can cover a calibration point for a few seconds after a
+  monitor is added; such a point is skipped only when the session itself confirms the pointer landed
+  there. A calibration started while a monitor is still being added reports that the layout changed
+  and is retried once. A failed calibration refuses pointer actions, it never clicks in the wrong place.
+- On Plasma 5.27 Wayland clicking Stop briefly activates the indicator (KWin 5.27); keyboard focus is
+  handed back at once, but a keystroke in flight at that moment can be lost.
 - Flatpak and Snap sandboxes are detected but not specially supported.
 - Screenshots cover the whole desktop; there is no per-window capture. Screenshot and zoom still
   work while the kill switch is engaged.

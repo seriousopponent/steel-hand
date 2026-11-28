@@ -128,6 +128,19 @@ class Harness(Gtk.Window):
         panel.pack_start(row, False, False, 0)
         overlay.add_overlay(panel)
         self.panel = panel
+        try:      # a small logical screen (e.g. 1920x1080 at scale 2 = 960x540): keep the panel clear of
+            #       the drawing-area points the tests click and scroll at (x >= 0.6, y 0.2..0.6)
+            mon = Gdk.Display.get_default().get_monitor(0).get_geometry()
+            if mon.width < 1300 or mon.height < 760:
+                panel.set_margin_start(10)
+                panel.set_margin_bottom(10)
+                panel.set_size_request(min(300, mon.width // 3), min(200, mon.height * 2 // 5))
+                sw.set_size_request(min(300, mon.width // 3), 90)
+                row.set_spacing(10)
+                for b in (self.src, self.dst):
+                    b.set_size_request(min(140, mon.width // 7), 50)
+        except Exception:  # noqa: BLE001
+            pass
 
         self.connect("key-press-event", self.on_key)
         self.connect("key-release-event", self.on_key)

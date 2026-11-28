@@ -336,10 +336,16 @@ class TestInputLive(unittest.TestCase):
         self.assertAlmostEqual(r["dx=-1"]["sum_dx"], -1 * per, delta=0.05)
         # GTK3 on Wayland binds wl_seat < 8 (no axis_value120): the compositor turns the high-resolution
         # wheel into whole-notch steps from its running total (GNOME: rounded at half a notch, wlroots:
-        # once a whole notch built up), so half a notch arrives as 0 or 1 notch there, never as 0.5
+        # once a whole notch built up), so half a notch arrives as 0 or 1 notch there, never as 0.5 --
+        # except niri 26.04, which passes the fraction on scaled (0.5 notch + the 1/120 lead-in),
+        # Hyprland 0.57.2, which rounds the running total UP (exactly 1 notch), and KWin (Plasma 6.8),
+        # which passes the fraction on in whole axis units of 1/15 notch (61/120 notch -> 7/15)
         half = r["dy=+0.5"]["sum_dy"]
-        self.assertTrue(any(abs(half - k * per) <= 0.05 for k in ((0, 1) if os.environ.get("WAYLAND_DISPLAY")
-                                                                    else (0.5,))), (half, per))
+        from steelhand import env
+        comp = env.compositor() if os.environ.get("WAYLAND_DISPLAY") else "x11"
+        want = {"x11": (0.5,), "niri": (0.5 + 1 / 120,), "hyprland": (1,), "kde": (7 / 15,)}.get(comp, (0, 1))
+        r["half_expected_notches"] = want
+        self.assertTrue(any(abs(half - k * per) <= 0.05 for k in want), (half, per, comp))
         self.assertAlmostEqual(r["dy=-2"]["sum_dx"], 0, delta=0.01)
         self.assertAlmostEqual(r["dx=+2"]["sum_dy"], 0, delta=0.01)
 

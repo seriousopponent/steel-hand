@@ -148,6 +148,25 @@ class TestX11Wheel(unittest.TestCase):
             self.assertEqual(self.rel(c._ptr.ev),
                              [(ui.REL_WHEEL_HI_RES, -1)] + [(ui.REL_WHEEL_HI_RES, -120), (ui.REL_WHEEL, -1)] * 2, kw)
 
+    def test_hyprland_counts_the_lead_in_into_the_amount(self):
+        # Hyprland 0.57.2: a GTK3 window gets ceil(running total / 1 notch) notches, so the 1/120 lead-in
+        # made 3 notches arrive as 4 (measured: 1 -> 1, 1+120 -> 2, 60+60 -> 1, 1+3*120 -> 4)
+        with mock.patch.object(inp, "_compositor", return_value="hyprland"):
+            c = self.make(session="wayland")
+            self.assertEqual(c.scroll(0.5, 0.5, dy=3, instant=True)["dy"], 3.0)
+        ev = self.rel(c._ptr.ev)
+        self.assertEqual(ev, [(ui.REL_WHEEL_HI_RES, -1), (ui.REL_WHEEL_HI_RES, -120), (ui.REL_WHEEL, -1),
+                              (ui.REL_WHEEL_HI_RES, -120), (ui.REL_WHEEL, -1),
+                              (ui.REL_WHEEL_HI_RES, -119), (ui.REL_WHEEL, -1)])
+        self.assertEqual(sum(v for code, v in ev if code == ui.REL_WHEEL_HI_RES), -360)
+        self.assertEqual(sum(v for code, v in ev if code == ui.REL_WHEEL), -3)
+        with mock.patch.object(inp, "_compositor", return_value="hyprland"):
+            c = self.make(session="wayland")
+            c.scroll(0.5, 0.5, dx=1 / 120, instant=True)          # the lead-in is the whole amount
+        self.assertEqual(self.rel(c._ptr.ev), [(ui.REL_HWHEEL_HI_RES, 1)])
+        for comp in ("niri", "sway", "gnome", "cosmic", "kde", ""):
+            self.assertFalse(inp.lead_in_counts(comp), comp)
+
     def test_scroll_reports_what_was_sent(self):
         c = self.make()
         self.assertEqual(c.scroll(0.5, 0.5, dy=3, instant=True),
@@ -824,6 +843,121 @@ class TestX11NewKeyboardLayoutWait(unittest.TestCase):
         self.assertEqual(calls, [(km.VIRTUAL_KEYBOARD_NAME,)])
         self.assertEqual(c.keyboard_settle, {"settled": True})
         done(c)
+
+    def test_controller_gives_its_device_the_core_layouts_when_nobody_does(self):
+        # Arch i3 / Openbox via startx, `setxkbmap tr,us` in .xinitrc: our device kept "us" for good
+        c, _clock = make()
+        c._kbd = None
+        us = (("pc_us_inet(evdev)",), ("English (US)",))
+        tr = (("pc_tr_us_2_inet(evdev)",), ("Turkish", "English (US)"))
+        waits = iter([{"settled": False, "device": us, "core": tr}, {"settled": True, "device": tr, "core": tr}])
+        with mock.patch.object(ui, "create_keyboard", return_value=Dev(_clock)), \
+                mock.patch.object(km, "session_type", return_value="x11"), \
+                mock.patch.object(km, "wait_x11_device_keymap", side_effect=lambda *a, **k: next(waits)), \
+                mock.patch.object(km, "x11_assign_device_keymap",
+                                  return_value={"assigned": True, "device_id": 14}) as assign:
+            c._keyboard()
+        assign.assert_called_once_with(km.VIRTUAL_KEYBOARD_NAME, source_id=None)
+        self.assertTrue(c.keyboard_settle["settled"])
+        self.assertEqual(c.keyboard_settle["device"], tr)
+        self.assertTrue(c.keyboard_settle["assigned"]["assigned"])
+        done(c)
+
+    def test_controller_leaves_the_device_alone_when_the_desktop_assigns_it_or_keymaps_are_unreadable(self):
+        for st in ({"settled": True, "device": "x", "core": "x"},                # Xfce / Plasma / GNOME
+                   {"settled": False, "device": None, "core": None, "error": "cannot read the X keymaps"},
+                   {"settled": False, "device": None, "core": ("a",)}):          # our device not listed
+            c, _clock = make()
+            c._kbd = None
+            with mock.patch.object(ui, "create_keyboard", return_value=Dev(_clock)), \
+                    mock.patch.object(km, "session_type", return_value="x11"), \
+                    mock.patch.object(km, "wait_x11_device_keymap", return_value=dict(st)), \
+                    mock.patch.object(km, "x11_assign_device_keymap") as assign:
+                c._keyboard()
+            assign.assert_not_called()
+            done(c)
+
+    def test_reference_is_the_users_keyboard_not_the_core(self):
+        # i3: after Steel Hand typed, the CORE keyboard had our device's "us" keymap while the user's
+        # keyboard had tr,us -- comparing with the core called the wrong layout "settled"
+        devs = [{"id": 5, "name": "Virtual core XTEST keyboard", "use": km._XI_SLAVE_KEYBOARD},
+                {"id": 7, "name": "Power Button", "use": km._XI_SLAVE_KEYBOARD},
+                {"id": 8, "name": "AT Translated Set 2 keyboard", "use": km._XI_SLAVE_KEYBOARD},
+                {"id": 11, "name": km.VIRTUAL_KEYBOARD_NAME, "use": km._XI_SLAVE_KEYBOARD},
+                {"id": 12, "name": km.VIRTUAL_KEYBOARD_NAME, "use": 3}]
+        self.assertEqual(km.x11_user_keyboard(km.VIRTUAL_KEYBOARD_NAME, devs)["id"], 8)
+        self.assertIsNone(km.x11_user_keyboard(km.VIRTUAL_KEYBOARD_NAME, devs[:2] + devs[3:]))
+        seen = []
+
+        def rd(display, device):
+            seen.append(device)
+            if device == "AT Translated Set 2 keyboard":
+                return {"text": self.TR_TXT, "device": device}
+            if device is None:
+                return {"text": self.US_TXT, "device": "core keyboard"}
+            return {"text": self.US_TXT, "device": device}
+        clock = Clock()
+        r = km.wait_x11_device_keymap(km.VIRTUAL_KEYBOARD_NAME, timeout=0.2, clock=clock.now, sleep=clock.sleep,
+                                      reader=rd, reference="AT Translated Set 2 keyboard")
+        self.assertFalse(r["settled"])
+        self.assertNotIn(None, seen)
+        self.assertEqual(r["reference"], "AT Translated Set 2 keyboard")
+
+    def test_assign_reads_the_source_device(self):
+        dev = {"id": 14, "name": km.VIRTUAL_KEYBOARD_NAME, "use": km._XI_SLAVE_KEYBOARD}
+        calls = []
+
+        def runner(argv, data):
+            calls.append(argv)
+            return (0, "xkb_keymap { tr };", "") if "-xkb" in argv else (0, "", "")
+        with mock.patch.dict(os.environ, {"DISPLAY": ":0"}):
+            r = km.x11_assign_device_keymap(km.VIRTUAL_KEYBOARD_NAME, devices_fn=lambda d: [dev],
+                                            runner=runner, source_id=8)
+        self.assertTrue(r["assigned"])
+        self.assertEqual(calls[0], ["xkbcomp", "-i", "8", "-xkb", ":0", "-"])
+        self.assertEqual(calls[1], ["xkbcomp", "-w", "0", "-i", "14", "-", ":0"])
+
+    def test_dotless_i_is_not_case_folded_onto_the_i_key(self):
+        us = km.build_keymap(km.RMLVO(layout="us", source="test"))
+        with self.assertRaises(km.ComboError):
+            km.parse_combo("ctrl+ı", us)          # was ctrl+i: 'ı'.upper() == 'I'
+        self.assertEqual(km.parse_combo("ctrl+A", us).key, km.parse_combo("ctrl+a", us).key)
+        tr = km.build_keymap(km.RMLVO(layout="tr", source="test"))
+        self.assertNotEqual(km.parse_combo("ctrl+ı", tr).key, km.parse_combo("ctrl+i", tr).key)
+        self.assertEqual(km.parse_combo("ctrl+İ", tr).key, km.parse_combo("ctrl+i", tr).key)
+
+    def test_assign_uploads_the_core_keymap_to_our_device_only(self):
+        devs = [{"id": 3, "name": "Virtual core keyboard", "use": 1},
+                {"id": 8, "name": "AT Translated Set 2 keyboard", "use": km._XI_SLAVE_KEYBOARD},
+                {"id": 14, "name": km.VIRTUAL_KEYBOARD_NAME, "use": km._XI_SLAVE_KEYBOARD},
+                {"id": 15, "name": km.VIRTUAL_KEYBOARD_NAME, "use": 2}]          # (a pointer of the same name)
+        calls = []
+
+        def runner(argv, data):
+            calls.append((argv, data))
+            if "-xkb" in argv:
+                return 0, "xkb_keymap { tr };", ""
+            return 0, "", ""
+        with mock.patch.dict(os.environ, {"DISPLAY": ":0"}):
+            r = km.x11_assign_device_keymap(km.VIRTUAL_KEYBOARD_NAME, devices_fn=lambda d: devs, runner=runner)
+        self.assertTrue(r["assigned"], r)
+        self.assertEqual(calls[0], (["xkbcomp", "-xkb", ":0", "-"], None))
+        self.assertEqual(calls[1], (["xkbcomp", "-w", "0", "-i", "14", "-", ":0"], "xkb_keymap { tr };"))
+        self.assertEqual(len(calls), 2)                          # nothing else is touched
+
+    def test_assign_refuses_when_unsure(self):
+        def runner(argv, data):
+            return (1, "", "boom") if "-i" in argv else (0, "xkb_keymap {};", "")
+        dev = {"id": 14, "name": km.VIRTUAL_KEYBOARD_NAME, "use": km._XI_SLAVE_KEYBOARD}
+        with mock.patch.dict(os.environ, {"DISPLAY": ":0"}):
+            self.assertFalse(km.x11_assign_device_keymap(km.VIRTUAL_KEYBOARD_NAME, devices_fn=lambda d: [],
+                                                         runner=runner)["assigned"])
+            self.assertFalse(km.x11_assign_device_keymap(km.VIRTUAL_KEYBOARD_NAME,
+                                                         devices_fn=lambda d: [dev, dict(dev, id=20)],
+                                                         runner=runner)["assigned"])
+            r = km.x11_assign_device_keymap(km.VIRTUAL_KEYBOARD_NAME, devices_fn=lambda d: [dev], runner=runner)
+        self.assertFalse(r["assigned"])
+        self.assertIn("boom", r["why"])
 
     def test_no_wait_on_wayland(self):
         c, _clock = make()

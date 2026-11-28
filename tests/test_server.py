@@ -1853,6 +1853,22 @@ class ScrollText(unittest.TestCase):
         self.assertIn("sent as 30/120 high-resolution", t)
         self.assertIn("whole notches", t)
 
+    def test_niri_and_hyprland_say_what_whole_notch_apps_get(self):
+        sent = {"dy": 0.5, "dx": 0.0, "hires": True, "path": "uinput"}
+        niri = server._scroll_text("down", 0.5, "", sent, "niri")
+        self.assertIn("sent as 60/120", niri)
+        self.assertIn("niri passes it on", niri)
+        self.assertNotIn("0.5 can arrive as 1 or as nothing", niri)
+        hypr = server._scroll_text("down", 0.5, "", sent, "hyprland")
+        self.assertIn("rounded up", hypr)
+        self.assertIn("1 whole notch", hypr)
+        self.assertNotIn("0.5 can arrive as 1 or as nothing", hypr)
+        self.assertIn("KWin passes it on", server._scroll_text("down", 0.5, "", sent, "kde"))
+        for comp in ("", "sway", "gnome", "cosmic"):
+            self.assertIn("0.5 can arrive as 1 or as nothing", server._scroll_text("down", 0.5, "", sent, comp))
+        self.assertEqual(server._scroll_text("down", 2, "", {"dy": 2.0, "dx": 0.0, "hires": True}, "niri"),
+                         "Scrolled down by 2 notches.")
+
     def test_whole_notch_plain(self):
         self.assertEqual(server._scroll_text("left", 2, "", {"dx": -2.0, "dy": 0.0, "hires": True, "path": "uinput"}),
                          "Scrolled left by 2 notches.")

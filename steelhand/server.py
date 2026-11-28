@@ -940,10 +940,19 @@ def _a_scroll(a):
     dx = {"left": -amt, "right": amt}.get(d, 0)
     dy = {"up": -amt, "down": amt}.get(d, 0)
     sent = _ptr_inp().scroll(nx, ny, dx=dx, dy=dy, at_cursor=sp is None)
-    return Res(_scroll_text(d, amt, note, sent), mutating=True, fx=[{"t": "ripple", "x": nx, "y": ny}])
+    return Res(_scroll_text(d, amt, note, sent, _scroll_compositor()), mutating=True,
+               fx=[{"t": "ripple", "x": nx, "y": ny}])
 
 
-def _scroll_text(d, amt, note, sent):
+def _scroll_compositor():
+    try:
+        from . import env
+        return env.compositor() if env.session_type() == "wayland" else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _scroll_text(d, amt, note, sent, comp=""):
     """What really went out (fractions are not always what an app sees)."""
     got = None
     if isinstance(sent, dict):
@@ -957,11 +966,21 @@ def _scroll_text(d, amt, note, sent):
         return f"Scrolled {d} by {_fmt(got)} notches{note}."
     if abs(got - round(got)) < 1e-9:
         return f"Scrolled {d} by {_fmt(got)} notches{note}."
-    return (f"Scrolled {d} by {_fmt(got)} notches{note}, sent as {round(got * 120)}/120 high-resolution wheel "
+    head = (f"Scrolled {d} by {_fmt(got)} notches{note}, sent as {round(got * 120)}/120 high-resolution wheel "
             "steps. Apps that read high-resolution scrolling (GTK4, Qt 6, Firefox, GTK3 under X11) get the "
-            "fraction; apps that only take whole notches (e.g. GTK3 on Wayland) get whole notches from the "
-            "compositor's running total instead: 0.5 can arrive as 1 or as nothing (GNOME rounds the total at "
-            "half a notch, sway passes a notch once a whole one has built up).")
+            "fraction; ")
+    c = (comp or "").lower()
+    if c == "niri":       # measured, niri 26.04: GTK3 got 0.5 notch scaled like a whole one (0.75 of 1.5)
+        return head + "niri passes it on to the others too (GTK3 on Wayland gets the fraction scaled like whole notches)."
+    if c == "kde":        # measured, Plasma 6.8 (KWin): 61/120 notch reached GTK3 as 7/15 notch
+        return head + ("KWin passes it on to the others too, in steps of 1/15 notch (GTK3 on Wayland got 0.5 "
+                       "notch as 7/15).")
+    if c == "hyprland":   # measured, Hyprland 0.57.2: running total rounded UP to whole notches
+        return head + ("apps that only take whole notches (e.g. GTK3 on Wayland) get the running total rounded up "
+                       "to whole notches on Hyprland: any fraction arrives there as 1 whole notch.")
+    return head + ("apps that only take whole notches (e.g. GTK3 on Wayland) get whole notches from the "
+                   "compositor's running total instead: 0.5 can arrive as 1 or as nothing (GNOME rounds the total at "
+                   "half a notch, sway passes a notch once a whole one has built up).")
 
 
 def _a_type(a):

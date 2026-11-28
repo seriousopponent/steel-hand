@@ -1193,6 +1193,116 @@ class _Out:
         return (x, y, w, h)
 
 
+_KW_REMEMBER = r"""
+var a = act();
+r = {id: a ? S(a.internalId) : "", ours: a ? a.pid === PID : false};
+"""
+
+# KWin activates the layer surface the human clicked although it asks for no keyboard
+# interactivity (measured on Plasma 5.27.5 Wayland: after a click on Stop the active window was
+# Steel Hand's indicator, the user's window had lost keyboard focus): give it back -- only when the
+# active window is OURS, to the window that was active when the pointer reached the button (else
+# the topmost normal window that is not ours).
+_KW_RESTORE = r"""
+var a = act();
+if (!a || a.pid !== PID) { r = {restored: false, why: a ? "active window is not ours" : "no active window"}; } else {
+  var t = null, L = wins();
+  if (TARGET) for (var i = 0; i < L.length; i++) if (S(L[i].internalId) === TARGET && L[i].pid !== PID) t = L[i];
+  if (t && (t.minimized || t.deleted)) t = null;
+  var via = "remembered";
+  if (!t) {
+    via = "stacking order";
+    var so = workspace.stackingOrder;
+    for (var i = so.length - 1; i >= 0; i--) {
+      var w = so[i];
+      if (w.pid !== PID && (w.normalWindow || w.dialog) && !w.minimized && !w.deleted) { t = w; break; }
+    }
+  }
+  if (t) setAct(t);
+  var b = act();
+  r = {restored: !!t && !!b && b.pid !== PID, via: via, to: t ? S(t.caption) : ""};
+}
+"""
+
+
+def kwin_focus_guard_wanted(desktop: str | None = None) -> bool:
+    """Plasma (KWin) only: other compositors honour keyboard_interactivity none."""
+    d = (desktop if desktop is not None else os.environ.get("XDG_CURRENT_DESKTOP", "")).lower()
+    return "kde" in d.split(":") or d == "kde"
+
+
+class KWinFocusGuard:
+    """Remember the active window when the pointer reaches the Stop button, give the keyboard focus
+    back to it after the press (see _KW_RESTORE).  Runs the KWin scripts on worker threads: the
+    overlay's event loop never waits for D-Bus.  ``bridge_fn`` -> a deskbridge.KWin (tests: a fake)."""
+
+    def __init__(self, bridge_fn=None, pid: int | None = None, delay: float = 0.05):
+        self.bridge_fn = bridge_fn
+        self.pid = os.getpid() if pid is None else pid
+        self.delay = delay
+        self.target = ""
+        self.t_remember = -1e9
+        self.last: dict | None = None
+        self._lock = threading.Lock()
+        self._br = None
+        self.dead = False
+
+    def _bridge(self):
+        if self._br is None and not self.dead:
+            try:
+                if self.bridge_fn is not None:
+                    self._br = self.bridge_fn()
+                else:
+                    from . import deskbridge
+                    self._br = deskbridge.get("kwin")
+            except Exception:  # noqa: BLE001
+                self._br = None
+            if self._br is None:
+                self.dead = True          # no KWin scripting here: never try again
+        return self._br
+
+    def remember(self, now: float, sync: bool = False):
+        if now - self.t_remember < 1.0:
+            return None
+        self.t_remember = now
+
+        def job():
+            br = self._bridge()
+            if br is None:
+                return
+            try:
+                r = br.run(_KW_REMEMBER, {"PID": self.pid})
+            except Exception:  # noqa: BLE001
+                return
+            if r.get("id") and not r.get("ours"):
+                with self._lock:
+                    self.target = r["id"]
+        return self._go(job, sync)
+
+    def restore(self, sync: bool = False):
+        def job():
+            time.sleep(self.delay)          # KWin activates on the press: after it
+            br = self._bridge()
+            if br is None:
+                return
+            with self._lock:
+                target = self.target
+            try:
+                self.last = br.run(_KW_RESTORE, {"PID": self.pid, "TARGET": target})
+            except Exception as e:  # noqa: BLE001
+                self.last = {"restored": False, "why": str(e)[:200]}
+        return self._go(job, sync)
+
+    @staticmethod
+    def _go(job, sync):
+        if sync:
+            job()
+            return None
+        t = threading.Thread(target=job, daemon=True)
+        t.start()
+        return t
+
+
 class WlOverlay:
     name = "wayland-layer-shell"
 
@@ -1232,6 +1342,7 @@ class WlOverlay:
         self.ptr_surf = 0
         self.ptr_xy = (0.0, 0.0)
         self.touch_ids: set = set()
+        self.focus_guard = KWinFocusGuard() if kwin_focus_guard_wanted() else None
         self.outputs: dict[int, _Out] = {}
         for name, iface, ver in list(w.global_list):
             if iface == "wl_output":
@@ -1387,6 +1498,9 @@ class WlOverlay:
                 if self.cdev:
                     self.w.send(self.cdev, 1, struct.pack("<II", serial, 4))  # shape: pointer (hand)
                 self.ctl.on_hover(self._in_btn(s, *self.ptr_xy))
+                fg = getattr(self, "focus_guard", None)
+                if fg is not None:
+                    fg.remember(time.monotonic())
         elif op == 1:  # leave
             if self._banner_of(self.ptr_surf):
                 self.ctl.on_hover(False)
@@ -1407,6 +1521,9 @@ class WlOverlay:
             if s and btn == 0x110:  # BTN_LEFT
                 if state == 1 and self._in_btn(s, *self.ptr_xy):
                     self.ctl.on_press()
+                    fg = getattr(self, "focus_guard", None)
+                    if fg is not None:
+                        fg.restore()
                 elif state == 0:
                     self.ctl.on_release()
 

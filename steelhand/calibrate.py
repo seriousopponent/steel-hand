@@ -759,6 +759,99 @@ def popup_fallback(session: str, wanted: list, actual: list) -> list[int]:
             if k >= len(actual) or actual[k] is None or [round(v) for v in actual[k]] != [round(v) for v in w]]
 
 
+VERIFY_MIN_S = 0.08       # verification: look at the motion events no earlier than this after a move,
+VERIFY_QUIET_S = 0.06     # ... and only once no new event came for this long,
+VERIFY_MAX_S = 0.8        # ... waiting at most this long
+
+
+def settled_events(read, since_t: float, clock=time.monotonic, sleep=time.sleep,
+                   min_s: float = VERIFY_MIN_S, quiet_s: float = VERIFY_QUIET_S,
+                   max_s: float = VERIFY_MAX_S) -> list:
+    """The events ``read(since_t)`` returns once their stream has gone quiet.
+
+    The calibration windows' main loop can run behind the X server / compositor (seen on Plasma
+    5.27 X11 right after monitors were added: the last event read 80 ms after a glide was one of
+    its intermediate points, 291 px before the target), so a fixed delay may read a position the
+    pointer has already left."""
+    start = clock()
+    n, changed = -1, start
+    while True:
+        evs = read(since_t)
+        now = clock()
+        if len(evs) != n:
+            n, changed = len(evs), now
+        if evs and now - start >= min_s and now - changed >= quiet_s:
+            return evs
+        if now - start >= max_s:
+            return evs
+        sleep(0.01)
+
+
+COVERED_STALE_MS = 20.0   # last event this long before the move ended: the window stopped seeing it
+
+
+def covered_landing(rec: dict) -> bool:
+    """A verification miss that is really a window ABOVE ours at the aim: the calibration window's
+    events stopped before the move ended (``last_event_ms`` < -COVERED_STALE_MS) while the pointer
+    position the session itself reports (X server ``x_pointer_px`` / compositor ``locator_px``) is at
+    the aim.  Seen on Plasma 5.27 X11: the KScreen "new display" OSD (989x219, centred on the primary
+    monitor) appears a few seconds after a monitor is added and hid the verification point there."""
+    e = rec.get("error_px")
+    if e is not None and e <= MAX_VERIFY_PX:
+        return False
+    if (rec.get("last_event_ms") is None or rec["last_event_ms"] > -COVERED_STALE_MS
+            or rec.get("landed_on") != rec.get("monitor")):
+        return False
+    real = rec.get("x_pointer_px") or rec.get("locator_px")
+    aim = rec.get("aim_px")
+    if not real or not aim:
+        return False
+    return math.hypot(real[0] - aim[0], real[1] - aim[1]) <= MAX_VERIFY_PX
+
+
+def verify_retry_due(rec: dict) -> bool:
+    """A verification landing that is to be measured once more before it counts as a miss: it was
+    observed, on the wrong monitor or more than MAX_VERIFY_PX off, and the move itself did not fail.
+    A wrong mapping misses again (and is refused); a one-off disturbance (a late or foreign
+    motion) does not refuse a correct calibration."""
+    if rec.get("unobserved") or rec.get("covered") or "error" in rec or "first_try" in rec:
+        return False
+    e = rec.get("error_px")
+    return e is None or e > MAX_VERIFY_PX
+
+
+RIVER_MAP_SETTLE_S = 0.15
+
+
+def river_placer(globals_fn=None, which=None, runner=None):
+    """river (river-classic 0.3) fullscreens every new window on the FOCUSED output, whatever output
+    xdg_toplevel.set_fullscreen names.  -> a function name -> bool that focuses output ``name``
+    with ``riverctl focus-output <name>`` (so the next calibration window opens there), or None when
+    this is not river (no zriver_control_v1 global) or riverctl is missing.  Other compositors are
+    never touched by this."""
+    import shutil
+    import subprocess
+    if _env.session_type() != "wayland":
+        return None
+    globs = (globals_fn or _env.wayland_globals)() or []
+    if "zriver_control_v1" not in globs:
+        return None
+    exe = (which or shutil.which)("riverctl")
+    if not exe:
+        return None
+
+    def focus(name: str) -> bool:
+        try:
+            if runner is not None:
+                return runner([exe, "focus-output", str(name)]) == 0
+            return subprocess.run([exe, "focus-output", str(name)], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  timeout=3.0).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return focus
+
+
 def in_layout_hole(d, rects, margin: float = 2.0) -> bool:
     """Would device point d (normalized) land outside every monitor if the compositor maps the
     device onto the layout's bounding box?  Such probe motions may produce no event at all (niri
@@ -1067,8 +1160,33 @@ def _run(points, timeout, write, path, stopped, auto, verify) -> dict:
         w.show_all()
         return w
 
-    for i in range(len(gmons)):
-        windows.append(make_window(i))
+    place = river_placer() if len(gmons) > 1 else None
+    if place is not None:
+        # river: one window at a time, each after focusing its output (it fullscreens a new window on
+        # the focused output); wait until it is up before the next one
+        placed = []
+        for i in range(len(gmons)):
+            placed.append(place(mons[i]["name"]))
+            drawn = []
+            win = make_window(i)
+            win.get_child().connect_after("draw", lambda *_a, d=drawn: d.append(1) or False)
+            windows.append(win)
+            # until it has drawn (its first buffer is committed: river picks the output when the
+            # view maps, which comes after the fullscreen configure, "ready"), and a moment more
+            end = time.monotonic() + 2.0
+            while time.monotonic() < end and not (drawn and i in state["ready"]):
+                while Gtk.events_pending():
+                    Gtk.main_iteration_do(False)
+                time.sleep(0.01)
+            end = time.monotonic() + RIVER_MAP_SETTLE_S
+            while time.monotonic() < end:
+                while Gtk.events_pending():
+                    Gtk.main_iteration_do(False)
+                time.sleep(0.01)
+        state["placement"] = "river: focus-output before each window (%d/%d focused)" % (sum(placed), len(placed))
+    else:
+        for i in range(len(gmons)):
+            windows.append(make_window(i))
 
     loop = GLib.MainLoop()
     t_start = time.monotonic()
@@ -1230,35 +1348,30 @@ def _run(points, timeout, write, path, stopped, auto, verify) -> dict:
         for fx, fy in ((0.3, 0.4), (0.8, 0.75), (0.55, 0.2)):
             for k in reach:
                 aims.append((k, fx, fy))
-        res = []
-        for n, (k, fx, fy) in enumerate(aims):
-            ctl._trace = [] if trace else None
-            check()
-            px0, py0, pw, ph = cal.monitors[k]["pixel"]
-            tx, ty = px0 + fx * pw, py0 + fy * ph
-            nx, ny = tx / cal.image[0], ty / cal.image[1]
+        def read_all(t):
+            with lock:
+                return sorted([e for e in events if e[0] >= t] + [e for e in enters if e[0] >= t])
+
+        def one(rec, k, tx, ty, nx, ny):
             t = time.monotonic()
-            rec = {"monitor": mons[k]["name"], "aim_px": [round(tx, 2), round(ty, 2)],
-                   "glide": (n // len(reach)) % 2 == 0}
             try:
                 ctl.move(nx, ny, instant=not rec["glide"])
             except InputError as e:
                 rec["error"] = str(e)[:300]
                 if ctl._trace:
                     rec["trace"] = ctl._trace
-                res.append(rec)
-                continue
+                return
+            t_done = time.monotonic()
             if trace and ctl._trace:
                 rec["trace"] = ctl._trace
-            time.sleep(0.08)
-            with lock:
-                evs = sorted([e for e in events if e[0] >= t] + [e for e in enters if e[0] >= t])
+            evs = settled_events(read_all, t)
             if not evs:
                 # e.g. under Steel Hand's own indicator banner (a layer above our windows): the
                 # runtime's landing check (compositor cursor position) passed, so it is not a miss
                 rec["unobserved"] = True
-                res.append(rec)
-                continue
+                return
+            rec["events"] = len(evs)
+            rec["last_event_ms"] = round((evs[-1][0] - t_done) * 1000.0, 1)   # after move() returned
             idx, gx, gy = to_global(evs[-1])
             lx0, ly0, lw, lh = cal.monitors[idx]["logical"]
             qx = cal.monitors[idx]["pixel"]
@@ -1271,14 +1384,49 @@ def _run(points, timeout, write, path, stopped, auto, verify) -> dict:
                 rec["locator_px"] = [round(det[1][0] * cal.image[0], 1), round(det[1][1] * cal.image[1], 1)]
                 rec["locator_error_px"] = round(math.hypot(det[1][0] * cal.image[0] - got[0],
                                                            det[1][1] * cal.image[1] - got[1]), 2)
+            elif _env.session_type() == "x11":
+                p = ctl._query_position(force=True)       # X server's pointer (XQueryPointer), diagnostic
+                if p is not None:
+                    rec["x_pointer_px"] = [round(p[0] * cal.image[0], 1), round(p[1] * cal.image[1], 1)]
+            if covered_landing(rec):
+                rec["covered"] = True            # another window above ours there; not a miss
+
+        res = []
+        for n, (k, fx, fy) in enumerate(aims):
+            ctl._trace = [] if trace else None
+            check()
+            px0, py0, pw, ph = cal.monitors[k]["pixel"]
+            tx, ty = px0 + fx * pw, py0 + fy * ph
+            nx, ny = tx / cal.image[0], ty / cal.image[1]
+            rec = {"monitor": mons[k]["name"], "aim_px": [round(tx, 2), round(ty, 2)],
+                   "glide": (n // len(reach)) % 2 == 0}
+            one(rec, k, tx, ty, nx, ny)
+            if verify_retry_due(rec):
+                first = {k2: rec.pop(k2) for k2 in ("landed_on", "got_px", "error_px", "events", "last_event_ms",
+                                                    "x_pointer_px", "locator_px", "locator_error_px", "covered")
+                         if k2 in rec}
+                check()
+                # step aside first (same monitor): a move onto the position the pointer already
+                # has produces no motion event at all
+                ax = tx + (-0.04 if fx > 0.5 else 0.04) * pw
+                try:
+                    ctl.move(ax / cal.image[0], ny, instant=True)
+                except InputError:
+                    pass
+                time.sleep(0.05)
+                one(rec, k, tx, ty, nx, ny)
+                rec["first_try"] = first
+                if rec.pop("unobserved", False):
+                    rec.update(first)               # not seen again: the first landing counts
             res.append(rec)
-        seen = [r for r in res if not r.get("unobserved")]
+        seen = [r for r in res if not r.get("unobserved") and not r.get("covered")]
         errs = [r.get("error_px") for r in seen]
         ok = (bool(seen) and all(e is not None for e in errs) and not any("error" in r for r in res)
               and {r["monitor"] for r in seen} == {mons[k]["name"] for k in reach})
         return {"points": res, "ok": ok and max(errs) <= MAX_VERIFY_PX,
                 "max_error_px": max(errs) if ok else None,
                 "unobserved": sum(1 for r in res if r.get("unobserved")),
+                "covered": sum(1 for r in res if r.get("covered")),
                 "locator_max_error_px": max([r["locator_error_px"] for r in res if "locator_error_px" in r],
                                             default=None)}
 
@@ -1531,6 +1679,14 @@ def _run(points, timeout, write, path, stopped, auto, verify) -> dict:
               "hole_misses": len(state["holes"]), "placement": state.get("placement"),
               "crossings": state["crossings"], "relative_gain": state["gain"],
               "error": state["error"] or build_err, "written": False}
+    changed = layout_changed(fp, mons)
+    if changed:
+        # e.g. started while a monitor was still being added: the X screen grew under the probes
+        # (Plasma 5.27: 8 of 16 probes "missing"); say so, so that it is retried on the new layout
+        result["error"] = LAYOUT_CHANGED + f" ({changed}) -- not stored" + (
+            f"; the measurement also said: {result['error']}" if result["error"] else "")
+        result["layout_changed"] = True
+        return result
     if result["error"]:
         return result
     if not state["sets"]:
@@ -1578,14 +1734,26 @@ def _run(points, timeout, write, path, stopped, auto, verify) -> dict:
         result["error"] = ("monitor layout fingerprint unavailable (steelhand.env.monitors() "
                            "failed); the calibration could never be matched at runtime -- not stored")
         return result
-    now_mons = current_monitors()
-    if fp != fingerprint(now_mons) and not same_layout(data["monitors"], now_mons):
-        result["error"] = "the monitor layout changed during the calibration -- not stored"
-        return result
     if write:
         save(merge(load(path), data), path)
         result["written"] = path
     return result
+
+
+LAYOUT_CHANGED = "the monitor layout changed during the calibration"
+
+
+def layout_changed(fp, mons, monitors_fn=None) -> str | None:
+    """Description of how the layout differs now from the one measured (fingerprint ``fp`` of
+    ``current_monitors()`` at the start, ``mons`` the target areas with their pixel rects), or None."""
+    now = (monitors_fn or current_monitors)()
+    if fp is None or fp == fingerprint(now):
+        return None
+    if same_layout(mons, now):
+        return None
+    return "%d monitor(s) at the start, now %d: %s" % (
+        len(mons), len(now), ", ".join("%s %sx%s+%s+%s" % (m.get("name"), m.get("width"), m.get("height"),
+                                                          m.get("x"), m.get("y")) for m in now))
 
 
 def _reachable_idx(m, mons) -> list[int]:

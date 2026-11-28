@@ -215,6 +215,44 @@ class TestHostMultiMonitor(unittest.TestCase):
         m = [e for e in evs if e["t"] in ("motion", "enter")]
         return m[-1] if m else None
 
+    def covered(self, sx, sy, evs, t_end):
+        """X11: the target window stopped seeing the motion before the call ended while the X
+        server's pointer is at the aim -- another window is above ours there (Plasma 5.27's KScreen
+        OSD, 989x219 centred on the primary monitor, a few seconds after a monitor was added)."""
+        if not os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+            return False
+        last = self.last_motion(evs)
+        if last is not None and last["time"] > t_end - 0.02:
+            return False
+        from steelhand import xtest
+        if not hasattr(type(self), "_xq"):
+            type(self)._xq = xtest.XTest(None, require_xtest=False)
+        p = self._xq.pointer_position()
+        if p is None:
+            return False
+        x0, y0, bw, bh = self.pix_bbox()
+        X, Y = (p[0] + 0.5 - x0) / bw * self.W, (p[1] + 0.5 - y0) / bh * self.H
+        ax, ay = self.aim(sx, sy)
+        return ((X - ax) ** 2 + (Y - ay) ** 2) ** 0.5 <= TOL_PX
+
+    def observed_point(self, k, fractions):
+        """First of ``fractions`` on monitor k where a plain move is observed in OUR window within
+        TOL_PX (points covered by another window are skipped, recorded in RESULTS["covered"])."""
+        for fx, fy in fractions:
+            sx, sy = self.shot_pt(k, fx, fy)
+            self.t.drain()
+            self.call(action="mouse_move", coordinate=[sx, sy])
+            t_end = time.monotonic()
+            time.sleep(0.15)
+            evs = self.t.drain()
+            e = self.err(k, self.last_motion(evs), sx, sy)
+            if e is not None and e <= TOL_PX:
+                return sx, sy
+            if not self.covered(sx, sy, evs, t_end):
+                self.fail(f"pre-move not observed on monitor {k} ({e}); not clicking")
+            RESULTS.setdefault("covered", []).append([self.t.mons[k]["name"], sx, sy])
+        self.fail(f"every pre-move point on monitor {k} is covered by another window; not clicking")
+
     # -- tests
     def test_1_refused_without_calibration(self):
         self.assertFalse(os.path.exists(self.cal_file))
@@ -269,11 +307,18 @@ class TestHostMultiMonitor(unittest.TestCase):
                 self.t.drain()
                 t0 = time.monotonic()
                 r = self.call(action="mouse_move", coordinate=[sx, sy])
-                dt = round(time.monotonic() - t0, 2)
+                t_end = time.monotonic()
+                dt = round(t_end - t0, 2)
                 time.sleep(0.15)
-                ev = self.last_motion(self.t.drain())
+                evs = self.t.drain()
+                ev = self.last_motion(evs)
                 rec = {"mon": self.t.mons[k]["name"], "shot": [sx, sy], "s": dt, "isError": r.get("isError"),
                        "error_px": self.err(k, ev, sx, sy)}
+                if not r.get("isError") and (rec["error_px"] is None or rec["error_px"] > TOL_PX) \
+                        and self.covered(sx, sy, evs, t_end):
+                    rec["covered"] = True         # X server pointer at the aim, our window under another
+                    res.append(rec)
+                    continue
                 if r.get("isError"):
                     rec["text"] = text(r)[:400]
                 res.append(rec)
@@ -291,6 +336,9 @@ class TestHostMultiMonitor(unittest.TestCase):
                 self.assertIsNotNone(rec["error_px"], rec)
                 self.assertLessEqual(rec["error_px"], TOL_PX, rec)
         RESULTS["moves"] = res
+        for k in range(n):        # a covered point is no evidence: most points must be observed
+            seen = [x for x in res if x["mon"] == self.t.mons[k]["name"] and not x.get("covered")]
+            self.assertGreaterEqual(len(seen), 2, res)
         self.assertTrue(os.path.exists(self.cal_file))
         # cursor_position reports where the pointer is (screenshot px)
         r = self.call(action="cursor_position")
@@ -304,15 +352,10 @@ class TestHostMultiMonitor(unittest.TestCase):
         if self.srv is None or not os.path.exists(self.cal_file):
             self.skipTest("needs test_2")
         clicks = []
+        alt = ((0.4, 0.55), (0.85, 0.15), (0.15, 0.85))
         for k in range(len(self.t.mons)):
-            sx, sy = self.shot_pt(k, 0.4, 0.55)
             # a press only where a plain move was just observed in OUR window on the expected monitor
-            self.t.drain()
-            self.call(action="mouse_move", coordinate=[sx, sy])
-            time.sleep(0.15)
-            e = self.err(k, self.last_motion(self.t.drain()), sx, sy)
-            if e is None or e > TOL_PX:
-                self.fail(f"pre-move not observed on monitor {k} ({e}); not clicking")
+            sx, sy = self.observed_point(k, alt)
             r = self.call(action="left_click", coordinate=[sx, sy])
             time.sleep(0.2)
             evs = self.t.drain()
@@ -325,15 +368,8 @@ class TestHostMultiMonitor(unittest.TestCase):
         RESULTS["clicks"] = clicks
         # drag: press on monitor 0, release on monitor 1 (implicit grab: the release is reported
         # by the window that got the press, in its own coordinates -> global)
-        a = self.shot_pt(0, 0.6, 0.5)
-        b = self.shot_pt(1, 0.4, 0.5)
-        for k, p in ((0, a), (1, b)):
-            self.t.drain()
-            self.call(action="mouse_move", coordinate=list(p))
-            time.sleep(0.15)
-            e = self.err(k, self.last_motion(self.t.drain()), *p)
-            if e is None or e > TOL_PX:
-                self.fail(f"pre-move for the drag not observed on monitor {k}; not dragging")
+        a = self.observed_point(0, ((0.6, 0.5), (0.8, 0.85), (0.6, 0.15)))
+        b = self.observed_point(1, ((0.4, 0.5), (0.2, 0.85), (0.4, 0.15)))
         self.t.drain()
         r = self.call(action="left_click_drag", start_coordinate=list(a), coordinate=list(b))
         time.sleep(0.3)

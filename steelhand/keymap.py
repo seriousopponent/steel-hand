@@ -960,31 +960,109 @@ def _x11_layout_signature(text: str) -> tuple:
     return (tuple(sym), tuple(names))
 
 
+_NOT_USER_KEYBOARDS = ("xtest", "power button", "sleep button", "video bus", "lid switch")
+
+
+def x11_user_keyboard(device_name: str, devices: list[dict]) -> dict | None:
+    """The user's own keyboard among the X input devices: a slave keyboard that is not ours
+    (``device_name``), not an XTEST device and not a button-only device (power / sleep button,
+    video bus).  The CORE keyboard is no reference: it takes the keymap of the slave that typed
+    last -- after Steel Hand typed, that is ours (measured on i3 4.25: core "us" while the user's
+    keyboard and setxkbmap said "tr,us")."""
+    cands = [d for d in devices if d.get("use") == _XI_SLAVE_KEYBOARD and d.get("name") != device_name]
+    real = [d for d in cands if not any(k in (d.get("name") or "").lower() for k in _NOT_USER_KEYBOARDS)]
+    return real[0] if real else None
+
+
 def wait_x11_device_keymap(device_name: str, display: str | None = None, timeout: float = 1.5,
                            poll: float = 0.05, clock=time.monotonic, sleep=time.sleep,
-                           reader=None) -> dict:
+                           reader=None, reference: str | None = None) -> dict:
     """A keyboard that just appeared on X11 starts with the X server's default keymap; desktops
     (KDE's keyboard daemon, GNOME / Xfce settings daemons) give it the session's layouts a moment
     later.  Typing in between used the wrong layout (Debian 12 Plasma X11, tr,us: a new device
     was "us" for ~0.5 s, then "tr,us"; an 'i' came out as the Turkish dotless 'ı').
-    Wait (bounded) until our device's layouts equal the core keyboard's.
-    -> {"settled": bool, "waited_s", "device": signature, "core": signature}.  Never raises."""
+    Wait (bounded) until our device's layouts equal the user's keyboard's (``reference``: that
+    device's name; by default looked up with x11_user_keyboard(), else the core keyboard).
+    -> {"settled": bool, "waited_s", "device": signature, "core": signature (the reference's),
+    "reference", "reference_id"}.  Never raises."""
     rd = reader or x11_keymap
+    ref_id = None
+    if reference is None and reader is None:
+        try:
+            u = x11_user_keyboard(device_name, x11_devices(display))
+        except Exception:  # noqa: BLE001
+            u = None
+        if u is not None:
+            reference, ref_id = u["name"], u["id"]
     t0 = clock()
     dev = core = None
     while True:
         try:
-            core = _x11_layout_signature(rd(display, None)["text"])
+            core = _x11_layout_signature(rd(display, reference)["text"])
             d = rd(display, device_name)
             dev = _x11_layout_signature(d["text"]) if d.get("device") == device_name else None
         except Exception:  # noqa: BLE001 - no X keymap access: nothing to wait for
             return {"settled": False, "waited_s": round(clock() - t0, 3), "device": dev, "core": core,
                     "error": "cannot read the X keymaps"}
         if dev is not None and dev == core:
-            return {"settled": True, "waited_s": round(clock() - t0, 3), "device": dev, "core": core}
+            return {"settled": True, "waited_s": round(clock() - t0, 3), "device": dev, "core": core,
+                    "reference": reference or "core keyboard", "reference_id": ref_id}
         if clock() - t0 >= timeout:
-            return {"settled": False, "waited_s": round(clock() - t0, 3), "device": dev, "core": core}
+            return {"settled": False, "waited_s": round(clock() - t0, 3), "device": dev, "core": core,
+                    "reference": reference or "core keyboard", "reference_id": ref_id}
         sleep(poll)
+
+
+def x11_assign_device_keymap(device_name: str, display: str | None = None, devices_fn=None,
+                             runner=None, source_id: int | None = None) -> dict:
+    """Give OUR slave keyboard ``device_name`` the keymap of the user's keyboard (X device
+    ``source_id``; None: the core keyboard).
+
+    On X11 without a desktop that configures new keyboards (i3, Openbox via startx), a device
+    created after ``setxkbmap`` keeps the X server's default layout for good.  This is what
+    ``setxkbmap -device <id>`` / ``xkbcomp -i <id>`` do: read the user's keyboard's keymap
+    (``xkbcomp [-i <source>] -xkb $DISPLAY -``) and upload it to that one device.  Only our device is changed (it
+    disappears with the process: nothing to restore); the user's devices are never touched.
+    -> {"assigned": bool, "device_id", "why"}.  Never raises."""
+    import subprocess
+    disp = display or os.environ.get("DISPLAY", "")
+    exe = shutil.which("xkbcomp")
+    if not disp:
+        return {"assigned": False, "why": "no X display"}
+    if not exe and runner is None:
+        return {"assigned": False, "why": "xkbcomp is not installed"}
+    try:
+        devs = (devices_fn or x11_devices)(display)
+    except Exception as e:  # noqa: BLE001
+        return {"assigned": False, "why": f"cannot list the X input devices: {e}"}
+    ours = [d for d in devs if d.get("name") == device_name and d.get("use") == _XI_SLAVE_KEYBOARD]
+    if len(ours) != 1:
+        return {"assigned": False, "why": f"{len(ours)} slave keyboards named {device_name!r}"}
+    dev_id = int(ours[0]["id"])
+
+    def run(argv, data=None):
+        if runner is not None:
+            return runner(argv, data)
+        e = dict(os.environ, LC_ALL="C", DISPLAY=disp)
+        p = subprocess.run([exe] + argv[1:], input=data, capture_output=True, text=True, timeout=5.0,
+                           env=e, stdin=None if data is not None else subprocess.DEVNULL)
+        return p.returncode, p.stdout, p.stderr
+
+    try:
+        rc, src, err = run(["xkbcomp"] + (["-i", str(int(source_id))] if source_id is not None else [])
+                           + ["-xkb", disp, "-"])
+        if rc != 0 or "xkb_keymap" not in (src or ""):
+            return {"assigned": False, "device_id": dev_id,
+                    "why": f"xkbcomp could not read the core keymap: {(err or '').strip()[:200]}"}
+        rc, _out, err = run(["xkbcomp", "-w", "0", "-i", str(dev_id), "-", disp], src)
+    except (OSError, subprocess.SubprocessError) as e:
+        return {"assigned": False, "device_id": dev_id, "why": f"xkbcomp failed: {e}"}
+    if rc != 0:
+        return {"assigned": False, "device_id": dev_id,
+                "why": f"xkbcomp -i {dev_id} failed: {(err or '').strip()[:200]}"}
+    return {"assigned": True, "device_id": dev_id, "source_id": source_id,
+            "why": "the %s keymap uploaded with xkbcomp -i %d" % (
+                "core keyboard's" if source_id is None else "X device %d's" % int(source_id), dev_id)}
 
 
 _libc_h = None
@@ -1124,7 +1202,10 @@ class Keymap:
         ks = self.chars.get(ch)
         if ks is None and len(ch) == 1:
             alt = ch.lower() if ch != ch.lower() else ch.upper()
-            if len(alt) == 1:
+            # only a true case pair: Turkish dotless 'ı' upper-cases to 'I', whose key is 'i' --
+            # "ctrl+ı" on a US layout pressed ctrl+i (measured, i3 with the X default layout)
+            back = alt.upper() if alt != alt.upper() else alt.lower()
+            if len(alt) == 1 and back == ch:
                 ks = self.chars.get(alt)
         return ks.code if ks else None
 

@@ -551,6 +551,36 @@ class TestAutoCalibration(unittest.TestCase):
         self.assertEqual(info["last_auto_calibration"]["written"], self.path)
         self.done(c)
 
+    def test_auto_retries_once_when_the_layout_changed_while_measuring(self):
+        # Plasma 5.27 X11: a calibration started while a monitor was still being added measured the
+        # old layout ("8 of 16 probe motions produced no event"); the child now says layout_changed
+        c, comp = self.controller()
+        calls = []
+
+        def child(**kw):
+            calls.append(kw)
+            if len(calls) == 1:
+                return {"error": cal.LAYOUT_CHANGED + " (...) -- not stored", "written": False,
+                        "layout_changed": True}
+            return self.write_ok()
+        with mock.patch.object(cal, "run_child", side_effect=child):
+            c.click(*norm_of("HDMI-A-1", 0.5, 0.5, cal.Calibration(per_output_data())))
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(inp._AUTO_LAST.get("retried_after_layout_change"))
+        self.assertEqual(len([e for e in comp.log if e[0] == "btn" and e[2] == 1]), 1)
+        self.done(c)
+
+    def test_auto_layout_change_is_retried_only_once(self):
+        c, comp = self.controller()
+        res = {"error": cal.LAYOUT_CHANGED + " -- not stored", "written": False, "layout_changed": True}
+        with mock.patch.object(cal, "run_child", return_value=res) as rc:
+            with self.assertRaises(InputError) as cm:
+                c.click(0.2, 0.2)
+            self.assertEqual(rc.call_count, 2)
+        self.assertIn("layout changed during the calibration", str(cm.exception))
+        self.assertEqual(comp.log, [])
+        self.done(c)
+
     def test_auto_failure_refuses_and_is_remembered(self):
         c, comp = self.controller()
         with mock.patch.object(cal, "run_child", return_value={"error": "windows covered", "written": False}) as rc:
@@ -1255,6 +1285,106 @@ class TestRunGuards(unittest.TestCase):
                 self.assertIn("another calibration", str(cm.exception))
             finally:
                 held.release()
+
+
+class TestRiverPlacement(unittest.TestCase):
+    """river-classic 0.3 fullscreens every new window on the FOCUSED output: three monitors were
+    refused ("window 2 ... is on the monitor at [0, 0, 1920, 1080]")."""
+
+    def test_river_focuses_the_output_before_each_window(self):
+        calls = []
+        with mock.patch.object(cal._env, "session_type", return_value="wayland"):
+            f = cal.river_placer(globals_fn=lambda: ["wl_compositor", "zriver_control_v1", "wl_output"],
+                                 which=lambda n: "/usr/bin/riverctl", runner=lambda argv: calls.append(argv) or 0)
+        self.assertIsNotNone(f)
+        self.assertTrue(f("Virtual-2"))
+        self.assertEqual(calls, [["/usr/bin/riverctl", "focus-output", "Virtual-2"]])
+
+    def test_every_other_compositor_is_left_alone(self):
+        ran = []
+        with mock.patch.object(cal._env, "session_type", return_value="wayland"):
+            for globs in (["wl_compositor", "zwlr_layer_shell_v1"],               # sway, Hyprland, niri ...
+                          ["wl_compositor", "zcosmic_toplevel_info_v1"],          # COSMIC
+                          ["wl_compositor", "org_kde_plasma_window_management"],  # KDE
+                          [], None):                                              # GNOME / unreadable
+                self.assertIsNone(cal.river_placer(globals_fn=lambda g=globs: g, which=lambda n: "/x",
+                                                   runner=lambda a: ran.append(a) or 0))
+            self.assertIsNone(cal.river_placer(globals_fn=lambda: ["zriver_control_v1"], which=lambda n: None))
+        with mock.patch.object(cal._env, "session_type", return_value="x11"):
+            self.assertIsNone(cal.river_placer(globals_fn=lambda: ["zriver_control_v1"], which=lambda n: "/x"))
+        self.assertEqual(ran, [])
+
+
+class TestVerifyObservation(unittest.TestCase):
+    """The verification's reading of where the pointer landed (Plasma 5.27 X11, monitors just added)."""
+
+    def test_settled_events_waits_for_late_events(self):
+        # a busy window main loop still delivers the glide's motions (every 30 ms) until 0.2 s after
+        # the move: a fixed 80 ms read took an intermediate point; the settled read takes the last one
+        clock = {"t": 0.0, "next": 0.03}
+        evs = [(0.0, 0, 10.0, 10.0)]
+
+        def sleep(d):
+            clock["t"] += d
+            if clock["t"] >= clock["next"] and len(evs) < 8:
+                evs.append((clock["t"], 0, 500.0 if len(evs) == 7 else 10.0 + len(evs), 400.0))
+                clock["next"] += 0.03
+        got = cal.settled_events(lambda t: [e for e in evs if e[0] >= t], 0.0,
+                                 clock=lambda: clock["t"], sleep=sleep)
+        self.assertEqual(got[-1][2:], (500.0, 400.0))
+        self.assertGreaterEqual(clock["t"], 0.18 + cal.VERIFY_QUIET_S)
+
+    def test_settled_events_returns_quickly_when_quiet_and_gives_up_at_max(self):
+        clock = {"t": 0.0}
+
+        def sleep(d):
+            clock["t"] += d
+        got = cal.settled_events(lambda t: [(0.0, 0, 1.0, 1.0)], 0.0, clock=lambda: clock["t"], sleep=sleep)
+        self.assertEqual(len(got), 1)
+        self.assertLess(clock["t"], cal.VERIFY_MIN_S + cal.VERIFY_QUIET_S + 0.02)
+        clock["t"] = 0.0
+        self.assertEqual(cal.settled_events(lambda t: [], 0.0, clock=lambda: clock["t"], sleep=sleep), [])
+        self.assertLessEqual(clock["t"], cal.VERIFY_MAX_S + 0.02)
+
+    def rec(self, **kw):
+        r = {"monitor": "Virtual-1", "aim_px": [576.0, 432.0], "landed_on": "Virtual-1",
+             "got_px": [1507.7, 603.59], "error_px": 947.37, "events": 34, "last_event_ms": -150.6,
+             "x_pointer_px": [576.5, 432.5]}
+        r.update(kw)
+        return r
+
+    def test_covered_by_a_foreign_window_is_not_a_miss(self):
+        # measured: KScreen's OSD (989x219 at 465,430) above the calibration window; the X server's
+        # pointer is at the aim, the window's last motion is 150 ms before the move ended
+        self.assertTrue(cal.covered_landing(self.rec()))
+
+    def test_a_real_miss_stays_a_miss(self):
+        self.assertFalse(cal.covered_landing(self.rec(x_pointer_px=[1507.5, 603.5])))   # pointer is there
+        self.assertFalse(cal.covered_landing(self.rec(last_event_ms=0.4)))               # events up to the end
+        self.assertFalse(cal.covered_landing(self.rec(x_pointer_px=None)))               # nothing to compare
+        self.assertFalse(cal.covered_landing(self.rec(landed_on="Virtual-2", error_px=None)))
+        self.assertFalse(cal.covered_landing(self.rec(error_px=0.5)))                    # not a miss at all
+        r = self.rec(x_pointer_px=None, locator_px=[576.4, 432.1])                     # Wayland locator
+        self.assertTrue(cal.covered_landing(r))
+
+    def test_retry_due(self):
+        self.assertTrue(cal.verify_retry_due(self.rec(x_pointer_px=None)))
+        self.assertTrue(cal.verify_retry_due(self.rec(landed_on="Virtual-2", error_px=None)))
+        self.assertFalse(cal.verify_retry_due(self.rec(error_px=1.0)))
+        self.assertFalse(cal.verify_retry_due(self.rec(covered=True)))
+        self.assertFalse(cal.verify_retry_due({"unobserved": True}))
+        self.assertFalse(cal.verify_retry_due(self.rec(error="refused")))
+        self.assertFalse(cal.verify_retry_due(self.rec(first_try={})))   # once only
+
+    def test_layout_changed(self):
+        mons = [dict(m, pixel=m["pixel"]) for m in MONS]
+        fp = cal.fingerprint(ENV_MONS)
+        self.assertIsNone(cal.layout_changed(fp, mons, monitors_fn=lambda: ENV_MONS))
+        self.assertIsNone(cal.layout_changed(None, mons, monitors_fn=lambda: []))
+        more = ENV_MONS + [{"name": "DP-9", "x": 99999, "y": 0, "width": 1280, "height": 1024, "scale": 1}]
+        msg = cal.layout_changed(fp, mons, monitors_fn=lambda: more)
+        self.assertIn("now 3", msg)
+        self.assertIn("DP-9 1280x1024+99999+0", msg)
 
 
 if __name__ == "__main__":

@@ -450,6 +450,24 @@ def _env_backend() -> str:
 _AUTO = object()
 
 
+def _compositor() -> str:
+    try:
+        from . import env
+        return env.compositor()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def lead_in_counts(compositor: str | None) -> bool:
+    """Whether the 1/120-notch lead-in of every scroll (InputController._prime_valuator) is taken out
+    of the amount instead of added to it.  Hyprland (0.57.2) gives a GTK3 window, which reads whole
+    notches only, the running total ROUNDED UP to whole notches (measured in 1/120 units: 1 -> 1
+    notch, 60 -> 1, 60+60 -> 1, 1+120 -> 2, 1+3*120 -> 4): the lead-in made 3 notches arrive as 4.
+    With the lead-in counted, 3 notches are sent as 1 + 120 + 120 + 119 high-resolution units:
+    3 there and exactly 3 everywhere else."""
+    return (compositor or "").lower() == "hyprland"
+
+
 class InputController:
     def __init__(self, backend: str | None = None, display: str | None = None, *,
                  abort_check=None, position_provider=_AUTO, forbidden_rects=None):
@@ -902,8 +920,18 @@ class InputController:
                 if _km.session_type() == "x11":
                     # the new X device starts with the server's default keymap until the desktop
                     # applies the session layouts to it: type only once it has them
-                    self.keyboard_settle = _km.wait_x11_device_keymap(_km.VIRTUAL_KEYBOARD_NAME,
-                                                                      sleep=self._raw_sleep)
+                    st = _km.wait_x11_device_keymap(_km.VIRTUAL_KEYBOARD_NAME, sleep=self._raw_sleep)
+                    if not st.get("settled") and st.get("device") and st.get("core") \
+                            and st["device"] != st["core"]:
+                        # nobody gives new keyboards the session layouts (i3 / Openbox via startx):
+                        # give OUR device the user's keyboard's keymap, as `setxkbmap -device` would
+                        st["assigned"] = _km.x11_assign_device_keymap(_km.VIRTUAL_KEYBOARD_NAME,
+                                                                      source_id=st.get("reference_id"))
+                        if st["assigned"].get("assigned"):
+                            st2 = _km.wait_x11_device_keymap(_km.VIRTUAL_KEYBOARD_NAME, timeout=1.0,
+                                                             sleep=self._raw_sleep)
+                            st.update(settled=st2.get("settled"), device=st2.get("device"))
+                    self.keyboard_settle = st
                 if self._keymaps is not None:
                     # per-device keymaps (X11 slave devices, sway/Hyprland): re-read now
                     self._keymaps.invalidate()
@@ -1394,9 +1422,20 @@ class InputController:
             t0 = time.monotonic()
             res = {}
             try:
-                # the child process takes the inter-process lock; the kill switch kills it
-                res = calibrate.run_child(path=self._cal_resolver.path,
-                                          poll=lambda: self._poll_abort(force=True))
+                for attempt in range(2):
+                    # the child process takes the inter-process lock; the kill switch kills it
+                    res = calibrate.run_child(path=self._cal_resolver.path,
+                                              poll=lambda: self._poll_abort(force=True))
+                    if not res.get("layout_changed") or attempt:
+                        break
+                    # the layout changed while it measured (a monitor was still being added):
+                    # once more, on the layout as it is now
+                    self._cal_resolver.invalidate()
+                    st = self._cal_resolver.state()
+                    if st["cal"] is not None or st["monitors"] <= 1 or st["fingerprint"] is None:
+                        break
+                    fp = st["fingerprint"]
+                    _AUTO_LAST.update(fingerprint=fp, monitors=st["names"], retried_after_layout_change=True)
             finally:
                 self._pos, self._pos_t = None, -1e9        # the pointer moved meanwhile
                 if not res.get("already"):               # "already": stored meanwhile, nothing moved
@@ -1408,6 +1447,8 @@ class InputController:
                               verify_max_error_px=(res.get("verify") or {}).get("max_error_px"))
             self._cal_resolver.invalidate()
             st = self._cal_resolver.state()
+            if st["cal"] is None and st["monitors"] <= 1 and st["fingerprint"] is not None:
+                return None                              # down to one monitor meanwhile: identity is exact
             if res.get("error") or st["cal"] is None:
                 msg = str(res.get("error") or "the calibration ran but nothing usable is stored for this "
                           f"layout ({st['status']})")[:500]
@@ -2118,14 +2159,19 @@ class InputController:
             if via_xtest:
                 self._x11_pointer_settled(wheel)
                 dev = wheel
+            count_lead_in = lead_in_counts(_compositor())
             for axis_lo, axis_hi, total in plan:
                 if not total:
                     continue
                 sign = 1 if total > 0 else -1
-                if hires and not via_xtest:
-                    self._prime_valuator(dev, axis_hi, sign)
                 remaining = abs(total)
                 acc = 0
+                if hires and not via_xtest:
+                    self._prime_valuator(dev, axis_hi, sign)
+                    if count_lead_in:
+                        # the lead-in is part of the amount here (see lead_in_counts)
+                        remaining -= 1
+                        acc = 1
                 while remaining > 0:
                     step = min(_ui.HI_RES_PER_NOTCH, remaining)
                     remaining -= step

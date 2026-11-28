@@ -519,6 +519,107 @@ class _V:
         return self.v
 
 
+class _FakeKWin:
+    """KWin scripting stand-in: the active window, a window list (pid per id), stacking order."""
+
+    def __init__(self, active, wins, stacking):
+        self.active, self.wins, self.stacking, self.runs = active, wins, stacking, []
+
+    def run(self, body, consts=None):
+        self.runs.append((body, dict(consts or {})))
+        pid = consts["PID"]
+        if body is ind._KW_REMEMBER:
+            return {"id": self.active, "ours": self.wins.get(self.active) == pid}
+        if self.wins.get(self.active) != pid:
+            return {"restored": False, "why": "active window is not ours"}
+        t = consts.get("TARGET")
+        if not (t and t in self.wins and self.wins[t] != pid):
+            t = next((w for w in reversed(self.stacking) if self.wins[w] != pid), None)
+        if t:
+            self.active = t
+        return {"restored": bool(t), "via": "x", "to": t}
+
+
+class TestKWinFocusGuard(unittest.TestCase):
+    """Plasma 5.27.5 Wayland: KWin activated the indicator's layer surface on the click on Stop
+    (keyboard_interactivity none, or not set) and the user's window lost the keyboard focus."""
+
+    PID = 4242
+
+    def guard(self, kw):
+        return ind.KWinFocusGuard(bridge_fn=lambda: kw, pid=self.PID, delay=0)
+
+    def test_gives_the_focus_back_to_the_window_active_before_the_click(self):
+        kw = _FakeKWin("editor", {"editor": 10, "term": 11, "ours": self.PID}, ["editor", "term", "ours"])
+        g = self.guard(kw)
+        g.remember(100.0, sync=True)
+        self.assertEqual(g.target, "editor")
+        kw.active = "ours"                         # KWin activated our surface on the press
+        g.restore(sync=True)
+        self.assertEqual(kw.active, "editor")      # not "term", the topmost
+        self.assertTrue(g.last["restored"])
+        self.assertEqual(kw.runs[-1][1]["PID"], self.PID)
+
+    def test_without_a_remembered_window_the_topmost_other_window(self):
+        kw = _FakeKWin("ours", {"editor": 10, "term": 11, "ours": self.PID}, ["editor", "term", "ours"])
+        g = self.guard(kw)
+        g.restore(sync=True)
+        self.assertEqual(kw.active, "term")
+
+    def test_does_nothing_when_the_focus_was_not_taken(self):
+        kw = _FakeKWin("editor", {"editor": 10, "term": 11, "ours": self.PID}, ["editor", "term", "ours"])
+        g = self.guard(kw)
+        g.remember(100.0, sync=True)
+        kw.active = "term"                         # the human switched windows: leave it
+        g.restore(sync=True)
+        self.assertEqual(kw.active, "term")
+        self.assertFalse(g.last["restored"])
+
+    def test_remember_is_throttled_and_never_remembers_ourselves(self):
+        kw = _FakeKWin("ours", {"ours": self.PID}, ["ours"])
+        g = self.guard(kw)
+        g.remember(100.0, sync=True)
+        self.assertEqual(g.target, "")
+        g.remember(100.5, sync=True)
+        self.assertEqual(len(kw.runs), 1)
+
+    def test_no_kwin_scripting_is_tried_once(self):
+        calls = []
+        g = ind.KWinFocusGuard(bridge_fn=lambda: calls.append(1), pid=self.PID, delay=0)
+        g.remember(1.0, sync=True)
+        g.restore(sync=True)
+        g.restore(sync=True)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(g.dead)
+
+    def test_only_on_plasma(self):
+        self.assertTrue(ind.kwin_focus_guard_wanted("KDE"))
+        for d in ("GNOME", "COSMIC", "sway", "Hyprland", "niri", "river", "", "XFCE"):
+            self.assertFalse(ind.kwin_focus_guard_wanted(d), d)
+
+    def test_wayland_click_on_stop_restores_through_the_guard(self):
+        import struct
+        ctl = ind.Controller(out_fd=os.open(os.devnull, os.O_WRONLY),
+                             stop_path=os.path.join(tempfile.mkdtemp(prefix="sh-fg-"), "STOP"), lng="en")
+        ov = object.__new__(ind.WlOverlay)
+        ov.ctl, ov.cdev, ov.ptr_surf, ov.ptr_xy, ov.touch_ids = ctl, 0, 0, (0.0, 0.0), set()
+        o = ind._Out(1, 10, 4)
+        o.lay = ind.banner_layout(400, 40, 1829)
+        b = ind._Surf("banner", o)
+        b.sid = 77
+        o.surfs["banner"] = b
+        ov.outputs = {1: o}
+        ov.focus_guard = mock.Mock()
+        bx, by, _bw, _bh = o.lay["btn"]
+        ctl.handle({"t": "action", "kind": "click"})
+        ov._on_ptr(0, struct.pack("<IIii", 1, 77, (bx + 5) * 256, (by + 5) * 256))
+        ov.focus_guard.remember.assert_called_once()
+        ov.focus_guard.restore.assert_not_called()
+        ov._on_ptr(3, struct.pack("<IIII", 3, 0, 0x110, 1))
+        ov.focus_guard.restore.assert_called_once_with()
+        self.assertEqual(ctl.model.phase, ind.STOPPED)
+
+
 class TestWaylandPointerDecode(unittest.TestCase):
     """The human's Stop click arrives as wl_pointer / wl_touch events on the banner surface."""
 

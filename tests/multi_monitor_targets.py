@@ -42,8 +42,30 @@ def main():
     ready = set()
     wins = []
 
+    def check_placement(attempt):
+        # COSMIC sometimes fullscreens a new window on the active output instead of the requested
+        # one: re-request; report where every window really is ("placed": monitor index per window)
+        placed = []
+        for w in wins:
+            m = disp.get_monitor_at_window(w.get_window()) if w.get_window() else None
+            g = m.get_geometry() if m is not None else None
+            r = [g.x, g.y, g.width, g.height] if g is not None else None
+            placed.append(next((k for k, mm in enumerate(mons) if [round(v) for v in mm["logical"]] == r), None))
+        if placed != list(range(len(mons))) and attempt < 3:
+            for k, w in enumerate(wins):
+                if placed[k] != k:
+                    w.unfullscreen()
+                    w.fullscreen_on_monitor(w.get_screen(), gidx[k])
+            GLib.timeout_add(1000, check_placement, attempt + 1)
+            return False
+        out({"t": "ready", "monitors": mons, "placed": placed})
+        return False
+
     popup = "--popup" in sys.argv     # X11: override-redirect windows on each monitor's rectangle
+    place = calibrate.river_placer() if len(mons) > 1 and not popup else None   # river: focused output
     for i, m in enumerate(mons):
+        if place is not None:
+            place(m["name"])
         w = Gtk.Window(type=Gtk.WindowType.POPUP) if popup else \
             Gtk.Window(title=f"Steel Hand test targets {i + 1}/{len(mons)}")
         w.set_decorated(False)
@@ -101,25 +123,19 @@ def main():
             w.fullscreen_on_monitor(w.get_screen(), gidx[i])
         w.show_all()
         wins.append(w)
-
-    def check_placement(attempt):
-        # COSMIC sometimes fullscreens a new window on the active output instead of the requested
-        # one: re-request; report where every window really is ("placed": monitor index per window)
-        placed = []
-        for w in wins:
-            m = disp.get_monitor_at_window(w.get_window()) if w.get_window() else None
-            g = m.get_geometry() if m is not None else None
-            r = [g.x, g.y, g.width, g.height] if g is not None else None
-            placed.append(next((k for k, mm in enumerate(mons) if [round(v) for v in mm["logical"]] == r), None))
-        if placed != list(range(len(mons))) and attempt < 3:
-            for k, w in enumerate(wins):
-                if placed[k] != k:
-                    w.unfullscreen()
-                    w.fullscreen_on_monitor(w.get_screen(), gidx[k])
-            GLib.timeout_add(1000, check_placement, attempt + 1)
-            return False
-        out({"t": "ready", "monitors": mons, "placed": placed})
-        return False
+        if place is not None:          # one at a time: the next focus-output only once this one is mapped there
+            drawn = []
+            area.connect_after("draw", lambda *_a, d=drawn: d.append(1) or False)
+            end = time.monotonic() + 2.0
+            while time.monotonic() < end and not (drawn and i in ready):
+                while Gtk.events_pending():
+                    Gtk.main_iteration_do(False)
+                time.sleep(0.01)
+            end = time.monotonic() + calibrate.RIVER_MAP_SETTLE_S
+            while time.monotonic() < end:
+                while Gtk.events_pending():
+                    Gtk.main_iteration_do(False)
+                time.sleep(0.01)
 
     loop = GLib.MainLoop()
 
