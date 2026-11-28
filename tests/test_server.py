@@ -756,6 +756,88 @@ class TestEnv(unittest.TestCase):
             c.close()
 
 
+
+class TestLayoutChangedSinceScreenshot(unittest.TestCase):
+    """Seen on GNOME 51 (VM, 3 monitors -> 2 with gdctl): a mouse_move with the coordinates of the
+    screenshot taken BEFORE the change was mapped onto the new layout and landed about 1000 px away
+    on another monitor, reported as success.  Coordinates of a stale frame must be refused."""
+
+    def setUp(self):
+        from unittest import mock
+        sys.path.insert(0, ROOT)
+        from steelhand import server
+        self.s = server
+        self.home = tempfile.mkdtemp(prefix="sh-frame-")
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.fakelog = os.path.join(self.home, "fake.log")
+        p = mock.patch.dict(os.environ, {"HOME": self.home, "STEELHAND_FAKE_BACKENDS": "1",
+                                         "STEELHAND_FAKE_LOG": self.fakelog, "STEELHAND_SETTLE_MS": "0"})
+        p.start()
+        self.addCleanup(p.stop)
+        for k in ("STEELHAND_DISABLED", "STEELHAND_STOP_FILE", "XDG_CONFIG_HOME"):
+            os.environ.pop(k, None)
+        server._WIN.update(last=None, unsupported=False, busy=False)
+        server._INPUT = None
+        self.addCleanup(setattr, server, "_INPUT", None)
+        server._FRAME["fp"] = None
+        self.addCleanup(server._FRAME.update, fp=None)
+        self.fp = "three-monitors"
+        inp = server._inp()
+        inp.layout_fingerprint = lambda: self.fp
+
+    def call(self, **a):
+        r = self.s.call_tool("computer", a)
+        return r, "\n".join(c["text"] for c in r["content"] if c["type"] == "text")
+
+    def moves(self):
+        if not os.path.exists(self.fakelog):
+            return 0
+        with open(self.fakelog) as f:
+            return sum(1 for x in f if x.strip() and json.loads(x)["call"] in ("move", "click", "drag"))
+
+    def test_stale_coordinates_refused_until_a_new_screenshot(self):
+        r, t = self.call(action="screenshot")
+        self.assertFalse(r["isError"], t)
+        r, t = self.call(action="mouse_move", coordinate=[100, 100], screenshot=False)
+        self.assertFalse(r["isError"], t)
+        n = self.moves()
+        self.fp = "two-monitors"                              # a monitor was unplugged / disabled
+        for a in ({"action": "mouse_move", "coordinate": [100, 100]},
+                  {"action": "left_click", "coordinate": [100, 100]},
+                  {"action": "left_click_drag", "start_coordinate": [1, 1], "coordinate": [100, 100]},
+                  {"action": "scroll", "coordinate": [10, 10], "scroll_direction": "down"}):
+            r, t = self.call(screenshot=False, **a)
+            self.assertTrue(r["isError"], (a, t))
+            self.assertIn("monitor layout changed since your last screenshot", t)
+        r = self.s.call_tool("computer_batch", {"actions": [{"action": "key", "text": "a"},
+                                                            {"action": "left_click", "coordinate": [5, 5]}],
+                                                "screenshot": False})
+        self.assertTrue(r["isError"])
+        self.assertEqual(self.moves(), n)                     # nothing was sent
+        r, t = self.call(action="key", text="a", screenshot=False)     # keyboard is unaffected
+        self.assertFalse(r["isError"], t)
+        r, t = self.call(action="screenshot")
+        r, t = self.call(action="mouse_move", coordinate=[100, 100], screenshot=False)
+        self.assertFalse(r["isError"], t)
+        self.assertEqual(self.moves(), n + 1)
+
+    def test_auto_screenshot_after_an_action_also_counts_and_unknown_layout_is_not_refused(self):
+        r, t = self.call(action="mouse_move", coordinate=[100, 100])   # no screenshot yet: no frame
+        self.assertFalse(r["isError"], t)                     # its follow-up screenshot sets the frame
+        self.fp = "other"
+        r, t = self.call(action="mouse_move", coordinate=[100, 100], screenshot=False)
+        self.assertTrue(r["isError"], t)
+        self.fp = None                                        # layout unreadable now: not refused here
+        r, t = self.call(action="mouse_move", coordinate=[100, 100], screenshot=False)
+        self.assertFalse(r["isError"], t)
+
+    def test_release_while_stopped_is_never_refused(self):
+        self.call(action="screenshot")
+        self.fp = "changed"
+        os.environ["STEELHAND_DISABLED"] = "1"
+        r, t = self.call(action="left_mouse_up", coordinate=[100, 100], screenshot=False)
+        self.assertFalse(r["isError"], t)
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -150,6 +150,54 @@ class TestSolver(unittest.TestCase):
         self.assertEqual(len(data["rejected_outliers"]), 2)
         self.assertLess(cal.Calibration(data).identity_error_px(), 0.5)
 
+    def test_clamped_samples_in_layout_gaps_are_dropped(self):
+        # KWin 6.8, Plasma VM: 1920x1080 at scale 1.5 on top, 1280x1024 below it and 1024x768 to the
+        # right of that one.  The region right of the top monitor is a gap: grid points aimed there
+        # are clamped onto the nearest monitor edge.  With the 4x4 grid of the automatic calibration,
+        # 4 of 16 samples were such points and the fit failed (residual 97 px); 5x5 worked.
+        mons = [mon("Virtual-1", (0, 0, 1280, 720), (0, 0, 1920, 1080), 1.5),
+                mon("Virtual-2", (0, 720, 1280, 1024), (0, 1080, 1920, 1536)),
+                mon("Virtual-3", (1280, 720, 1024, 768), (1920, 1080, 1536, 1152))]
+        mapping = whole_layout_mapping(mons)
+
+        def clamped(dx, dy):
+            lx, ly = mapping(dx, dy)
+            for m in mons:
+                x, y, w, h = m["logical"]
+                if x <= lx < x + w and y <= ly < y + h:
+                    return lx, ly
+            best = None
+            for m in mons:                       # nearest point of any monitor (edge pixel)
+                x, y, w, h = m["logical"]
+                p = (min(max(lx, x), x + w - 1), min(max(ly, y), y + h - 1))
+                if best is None or math.dist(p, (lx, ly)) < math.dist(best, (lx, ly)):
+                    best = p
+            return best
+        for n in (4, 5):
+            s = simulate(mons, clamped, n=n, lo=0.06, hi=0.94)
+            self.assertEqual(len(s), n * n)
+            data = cal.solve(s, mons, reject_outliers=True)
+            self.assertLess(data["max_residual_px"], 0.01, n)
+            self.assertTrue(all(r.get("clamped") for r in data["rejected_outliers"]), n)
+            k = cal.Calibration(data)
+            self.assertLess(k.identity_error_px(), 0.5)
+        # without rejection nothing is dropped silently
+        self.assertGreater(cal.solve(simulate(mons, clamped, n=4, lo=0.06, hi=0.94), mons)["max_residual_px"], 2)
+
+    def test_run_as_main_uses_the_canonical_module(self):
+        # `python3 -m steelhand.calibrate` (the automatic calibration's child) used to run a second
+        # copy of the module whose Unreachable steelhand.input did not catch: the verification
+        # failed on every layout with a gap the glide crosses (KWin 6.8 VM, diagonal monitors)
+        import io
+        import runpy
+        from contextlib import redirect_stdout
+        with mock.patch.object(cal, "main", return_value=7) as m, \
+                mock.patch.object(sys, "argv", ["calibrate", "--help"]), redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                runpy.run_module("steelhand.calibrate", run_name="__main__")
+        self.assertEqual(cm.exception.code, 7)
+        m.assert_called_once_with()
+
     def test_noise_reported_as_residual(self):
         mons = [mon("A", (0, 0, 1000, 1000), (0, 0, 1000, 1000))]
         s = simulate(mons, whole_layout_mapping(mons))

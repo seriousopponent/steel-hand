@@ -354,6 +354,38 @@ class TestGroups(unittest.TestCase):
             g, src = km.active_group(["English (US)", "Turkish"])
         self.assertEqual((g, src), (1, "STEELHAND_XKB_GROUP"))
 
+    def test_gnome_shell_group_with_locale_layout(self):
+        # Seen on Fedora 45 / gnome-shell 51: sources [tr] with an en_US locale -> keymap "tr,us"
+        self.assertEqual(km.gnome_shell_group("[('xkb', 'tr')]", "@a(ss) []", 2), 0)
+        self.assertEqual(km.gnome_shell_group("[('xkb', 'tr')]", "@a(ss) []", 1), 0)   # locale = tr
+        us_tr = "[('xkb', 'us'), ('xkb', 'tr')]"
+        self.assertEqual(km.gnome_shell_group(us_tr, "[('xkb', 'tr'), ('xkb', 'us')]", 2), 1)
+        self.assertEqual(km.gnome_shell_group(us_tr, "[('xkb', 'tr'), ('xkb', 'us')]", 3), 1)  # gs 46
+        de_fr = "[('xkb', 'de'), ('xkb', 'fr')]"
+        self.assertEqual(km.gnome_shell_group(de_fr, "[('xkb', 'fr')]", 3), 1)
+        # four sources, locale layout not among them: gnome-shell 51 -> "de,tr,fr,us" + "it,us"
+        four = "[('xkb', 'de'), ('xkb', 'tr'), ('xkb', 'fr'), ('xkb', 'it')]"
+        self.assertEqual(km.gnome_shell_group(four, "[('xkb', 'it')]", 2), 0)
+        self.assertEqual(km.gnome_shell_group(four, "[('xkb', 'fr')]", 4), 2)
+        # mru-sources still lists removed sources (seen after switching sources [us, de] -> [tr]):
+        # gnome-shell uses the first MRU entry that still exists, else the first source
+        self.assertEqual(km.gnome_shell_group("[('xkb', 'tr')]", "[('xkb', 'de'), ('xkb', 'us')]", 2), 0)
+        self.assertEqual(km.gnome_shell_group(us_tr, "[('xkb', 'de'), ('xkb', 'tr')]", 2), 1)
+        r, g = km.parse_gnome(us_tr, "[('xkb', 'de'), ('xkb', 'tr')]", None)
+        self.assertEqual((r.layout, g), ("us,tr", 1))
+        # an IME source is current, or a layout count no model produces: unknown, never a guess
+        self.assertIsNone(km.gnome_shell_group("[('xkb', 'us'), ('ibus', 'anthy')]", "[('ibus', 'anthy')]", 2))
+        self.assertIsNone(km.gnome_shell_group(us_tr, "[('xkb', 'tr')]", 5))
+        self.assertIsNone(km.gnome_shell_group("@a(ss) []", None, 2))
+
+    def test_active_group_gnome_shell_keymap(self):
+        def run(a, **k):
+            return {"sources": "[('xkb', 'tr')]", "mru-sources": "@a(ss) []"}.get(a[-1])
+        with mock.patch.dict(os.environ, {"STEELHAND_DESKTOP": "gnome"}), \
+                mock.patch.object(km.shutil, "which", return_value="/usr/bin/gsettings"), \
+                mock.patch.object(km, "_run", side_effect=run):
+            self.assertEqual(km.active_group(["Turkish", "English (US)"]), (0, "gsettings mru-sources"))
+
     def test_active_group_sources(self):
         lay = ["English (US)", "Turkish"]
         env = {"STEELHAND_DESKTOP": "kde"}

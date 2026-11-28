@@ -258,11 +258,13 @@ def _num_list(a, key, n):
     return list(v)
 
 
-def _point(a, key, W, H):
+def _point(a, key, W, H, frame=True):
     v = _num_list(a, key, 2)
     if v is None:
         return None
     x, y = v
+    if frame:
+        _check_frame()
     if not (0 <= x < W and 0 <= y < H):
         raise ActionError(f"'{key}' [{_fmt(x)}, {_fmt(y)}] is outside the screenshot ({W}x{H}). "
                           f"Valid range: x 0-{W - 1}, y 0-{H - 1}.")
@@ -324,8 +326,39 @@ def _image(data, mime):
     return {"type": "image", "data": base64.b64encode(data).decode("ascii"), "mimeType": mime}
 
 
+# monitor layout of the latest screenshot: coordinates refer to that image, so a pointer action
+# after a hot-plug / layout change (before a new screenshot) must not be mapped onto the new layout
+_FRAME: dict = {"fp": None}
+
+
+def _layout_fp():
+    """Current monitor-layout fingerprint (the pointer path's cached lookup), or None.  Never raises."""
+    try:
+        fn = getattr(_inp(), "layout_fingerprint", None)
+        return fn() if callable(fn) else None
+    except Exception:  # noqa: BLE001 - no input backend: nothing to protect
+        return None
+
+
+def _note_frame():
+    _FRAME["fp"] = _layout_fp()
+
+
+def _check_frame():
+    """Refuse coordinates from a screenshot taken before the monitor layout changed."""
+    old = _FRAME["fp"]
+    if old is None:
+        return
+    now = _layout_fp()
+    if now is not None and now != old:
+        raise ActionError("Refused: the monitor layout changed since your last screenshot (a monitor was "
+                          "plugged in, unplugged, rearranged or rescaled), so its coordinates no longer "
+                          "match the screen; nothing was sent. Take a new screenshot and use its coordinates.")
+
+
 def _shot_parts():
     data, mime, w, h = _capture(lambda: _screen().screenshot(max_edge()))
+    _note_frame()
     return [_text(f"Screenshot {w}x{h}. Coordinates for actions are pixels in this image."), _image(data, mime)]
 
 
@@ -791,6 +824,7 @@ def _ind_shutdown():
 
 def _a_screenshot(a):
     data, mime, w, h = _capture(lambda: _screen().screenshot(max_edge()))
+    _note_frame()
     return Res("Screenshot taken.",
                [(f"Screenshot {w}x{h}. Coordinates for actions are pixels in this image.", data, mime)])
 
@@ -851,12 +885,13 @@ def _a_down_up(down):
     def f(a):
         W, H = _dims()
         inp = _ptr_inp()
-        p = _point(a, "coordinate", W, H)
         if not down and kill_reason():
-            # kill switch on: only release, exactly where the pointer is (no motion, no ripple)
+            # kill switch on: only release, exactly where the pointer is (no motion, no ripple);
+            # never refused, not even for a bad or stale coordinate
             inp.button_up("left")
             return Res("Left mouse button released (Steel Hand is stopped: the pointer was not moved).",
                        mutating=True)
+        p = _point(a, "coordinate", W, H)
         n = _norm(p[0], p[1], W, H) if p is not None else _cursor_now()
         if n is not None:
             _guard(n, W, H, "pointer position")
@@ -1053,7 +1088,8 @@ def validate_action(a):
                               f"(screenshot is {W}x{H}).")
     elif act in _COORD_OPTIONAL or act in ("mouse_move", "left_click_drag"):
         W, H = _dims()
-        p = _point(a, "coordinate", W, H)
+        # a release while stopped is never refused (the handler releases in place)
+        p = _point(a, "coordinate", W, H, frame=not (act == "left_mouse_up" and kill_reason()))
         if p is None and act in ("mouse_move", "left_click_drag"):
             raise ActionError(f"{act} needs 'coordinate': [x, y]" + (" (the drop point)." if act == "left_click_drag"
                                                                       else "."))

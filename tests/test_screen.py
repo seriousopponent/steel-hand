@@ -37,6 +37,27 @@ class Reencode(unittest.TestCase):
         with self.assertRaises(screen.ScreenError):
             screen.reencode(b"not an image")
 
+    def test_jpeg_encoder_never_gets_alpha(self):
+        # gdk-pixbuf 2.44 + glycin (Fedora 45) writes an RGBA pixbuf as a GRAYSCALE JPEG: the
+        # portal's RGBA PNG must be flattened to RGB before JPEG encoding, colours kept.
+        pb = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, 40, 30)
+        pb.fill(0xFF00FFFF)
+        seen = []
+        real = GdkPixbuf.Pixbuf.save_to_bufferv
+
+        def spy(self_pb, kind, keys, vals):
+            seen.append((kind, self_pb.get_has_alpha(), self_pb.get_n_channels()))
+            return real(self_pb, kind, keys, vals)
+        with mock.patch.object(GdkPixbuf.Pixbuf, "save_to_bufferv", spy):
+            data, mime = screen._encode(pb, "jpeg", 90)
+            screen._encode(pb, "png", 90)
+        self.assertEqual(seen, [("jpeg", False, 3), ("png", True, 4)])   # PNG keeps the alpha
+        ld = GdkPixbuf.PixbufLoader()
+        ld.write(data)
+        ld.close()
+        r, g, b = ld.get_pixbuf().get_pixels()[:3]
+        self.assertTrue(r > 200 and g < 50 and b > 200, (r, g, b))
+
 
 class ScaledSizeMath(unittest.TestCase):
     def test_fit_never_upscales_and_keeps_long_edge(self):
@@ -456,6 +477,42 @@ class PortalMessages(unittest.TestCase):
             with self.assertRaises(screen.ScreenError) as cm:
                 screen._portal_capture()
         self.assertIn("approve the screenshot permission dialog", str(cm.exception))
+
+    def test_late_approval_after_timeout_leaves_no_screenshot_behind(self):
+        # seen on GNOME 51: the dialog was approved after the 30 s timeout and the portal wrote
+        # ~/Pictures/Screenshot.png, which nobody deleted
+        handle = "/org/freedesktop/portal/desktop/request/x/late"
+        subs = []
+
+        class Bus:
+            def get_unique_name(self):
+                return ":1.99"
+
+            def signal_subscribe(self, _n, _i, _s, path, _a, _f, cb):
+                subs.append((path, cb))
+                return len(subs)
+
+            def signal_unsubscribe(self, *a):
+                pass
+
+            def call_sync(self, *a):
+                return GLib.Variant("(o)", (handle,))
+
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        shot = os.path.join(d, "Screenshot.png")
+        with mock.patch.object(screen.Gio, "bus_get_sync", return_value=Bus()), \
+                mock.patch.object(screen, "_portal_timeout", return_value=0.2), \
+                mock.patch.object(screen, "_LATE_REPLY_WAIT_S", 5.0):
+            with self.assertRaises(screen.ScreenError):
+                screen._portal_capture()
+        # [0] token path, [1] resubscribed real handle (call-scoped), [2] the late-reply reaper
+        self.assertEqual([p for p, _cb in subs[1:]], [handle, handle])
+        late = [subs[2][1]]
+        open(shot, "wb").close()
+        late[0](None, None, None, None, "Response",
+                GLib.Variant("(ua{sv})", (0, {"uri": GLib.Variant("s", "file://" + shot)})))
+        self.assertFalse(os.path.exists(shot))
 
 
 # --------------------------------------------------------------------------- nested X server (real Xlib)

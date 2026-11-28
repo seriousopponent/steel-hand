@@ -2142,6 +2142,15 @@ class InputController:
         except Exception as e:  # noqa: BLE001
             return {"error": str(e)}
 
+    def layout_fingerprint(self) -> str | None:
+        """Fingerprint of the current monitor layout (the same cached, hot-plug-aware lookup the
+        pointer path uses), or None when it cannot be read.  Never raises."""
+        try:
+            from . import calibrate
+            return self._resolver(calibrate).state()["fingerprint"]
+        except Exception:  # noqa: BLE001
+            return None
+
     def calibration_info(self) -> dict:
         """Pointer calibration status for the current monitor layout (never raises)."""
         try:

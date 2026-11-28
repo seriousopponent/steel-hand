@@ -245,6 +245,23 @@ def _gvariant(text: str | None):
         return None
 
 
+def _gnome_current_source(ids: list, mru: str | None, current: str | None = None) -> tuple | None:
+    """The input source GNOME Shell has active: the first mru-sources entry that is still among
+    the sources (gnome-shell rebuilds its MRU list that way: mru-sources keeps entries of
+    removed sources until the user switches), else the legacy `current` index, else the first
+    source."""
+    if not ids:
+        return None
+    for m in _gvariant(mru) or []:
+        if isinstance(m, (tuple, list)) and len(m) == 2 and tuple(m) in ids:
+            return tuple(m)
+    if current is not None:
+        ci = _gvariant(current)
+        if isinstance(ci, int) and 0 <= ci < len(ids):
+            return ids[ci]
+    return ids[0]
+
+
 def parse_gnome(sources: str | None, mru: str | None, options: str | None,
                 current: str | None = None) -> tuple[RMLVO | None, int | None]:
     """org.gnome.desktop.input-sources -> (RMLVO, active group within the keymap).
@@ -258,16 +275,8 @@ def parse_gnome(sources: str | None, mru: str | None, options: str | None,
     xkb = [s[1] for s in src if isinstance(s, (tuple, list)) and len(s) == 2 and s[0] == "xkb"]
     if not xkb:
         return None, None
-    cur = None
-    mru_l = _gvariant(mru) or []
-    if mru_l and isinstance(mru_l[0], (tuple, list)) and len(mru_l[0]) == 2:
-        cur = tuple(mru_l[0])
-    elif current is not None:
-        ci = _gvariant(current)
-        if isinstance(ci, int) and 0 <= ci < len(src):
-            cur = tuple(src[ci])
-    if cur is None:
-        cur = tuple(src[0])
+    cur = _gnome_current_source([tuple(s) for s in src if isinstance(s, (tuple, list)) and len(s) == 2],
+                                mru, current) or tuple(src[0])
     group = None
     chunk = xkb[:4]
     if cur[0] == "xkb" and cur[1] in xkb:
@@ -284,6 +293,50 @@ def parse_gnome(sources: str | None, mru: str | None, options: str | None,
     r = RMLVO(layout=",".join(lays), variant=",".join(vars_) if any(vars_) else "",
               options=",".join(o for o in opts if isinstance(o, str)), source="gsettings")
     return r, group
+
+
+def gnome_shell_group(sources: str | None, mru: str | None, n_layouts: int,
+                      current: str | None = None) -> int | None:
+    """Active group of the keymap GNOME Shell installed, from org.gnome.desktop.input-sources.
+
+    GNOME Shell adds the UI locale's layout to the keymap (keyboardManager.js
+    _buildGroupStrings), so a single "tr" source gives the keymap "tr,us".  How it chunks the
+    sources changed between releases: gnome-shell 46 uses chunks of 3 and always appends the
+    locale layout; gnome-shell 51 fills chunks of up to 4 and appends the locale layout only to
+    a chunk that lacks it (keeping a slot free for it).  Which source is the locale's layout is
+    not known here, so every model and every locale position is tried; the group is returned
+    only when all the models that produce `n_layouts` layouts agree, never a guess."""
+    src = _gvariant(sources)
+    if not src or n_layouts < 1:
+        return None
+    ids = [tuple(s) for s in src if isinstance(s, (tuple, list)) and len(s) == 2]
+    xkb = [s[1] for s in ids if s[0] == "xkb"]
+    if not xkb:
+        return None
+    cur = _gnome_current_source(ids, mru, current)
+    if cur is None or cur[0] != "xkb" or cur[1] not in xkb:
+        return None
+    i = xkb.index(cur[1])
+    found = set()
+    # chunks of 4, nothing appended (what parse_gnome models)
+    start = (i // 4) * 4
+    found.add((len(xkb[start:start + 4]), i - start))
+    # gnome-shell 46: chunks of 3, locale layout always appended
+    start = (i // 3) * 3
+    found.add((len(xkb[start:start + 3]) + 1, i - start))
+    # gnome-shell 51: locale-aware chunks of up to 4; locale at any position, or not a source
+    for loc in [None] + list(range(len(xkb))):
+        group, chunk_of = [], {}
+        for j in range(len(xkb)):
+            is_loc, has_loc = j == loc, loc in group
+            if len(group) == 4 or (len(group) == 3 and not has_loc and not is_loc):
+                group = []
+            group.append(j)
+            chunk_of[j] = group
+        chunk = chunk_of[i]
+        found.add((len(chunk) + (0 if loc in chunk else 1), chunk.index(i)))
+    groups = {g for n, g in found if n == n_layouts}
+    return groups.pop() if len(groups) == 1 else None
 
 
 def _ini_section(text: str, section: str) -> dict:
@@ -1359,11 +1412,17 @@ def active_group(layouts: list[str], device_name: str = VIRTUAL_KEYBOARD_NAME,
         if m and int(m.group(1)) < len(layouts):
             return int(m.group(1)), "KDE D-Bus org.kde.KeyboardLayouts"
     if de in ("gnome", "cinnamon") and shutil.which("gsettings"):
-        r, g = parse_gnome(_run(["gsettings", "get", "org.gnome.desktop.input-sources", "sources"]),
-                           _run(["gsettings", "get", "org.gnome.desktop.input-sources",
-                                 "mru-sources"]), None)
-        if r is not None and g is not None and len(r.layout.split(",")) == len(layouts):
-            return g, "gsettings mru-sources"
+        s = _run(["gsettings", "get", "org.gnome.desktop.input-sources", "sources"])
+        mru = _run(["gsettings", "get", "org.gnome.desktop.input-sources", "mru-sources"])
+        if de == "gnome":
+            # GNOME Shell's keymap may carry the locale layout too: model its chunking
+            g = gnome_shell_group(s, mru, len(layouts))
+            if g is not None:
+                return g, "gsettings mru-sources"
+        else:
+            r, g = parse_gnome(s, mru, None)
+            if r is not None and g is not None and len(r.layout.split(",")) == len(layouts):
+                return g, "gsettings mru-sources"
     return None, ""
 
 

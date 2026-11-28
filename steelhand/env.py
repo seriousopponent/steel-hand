@@ -110,12 +110,41 @@ def _uid_of(path: str) -> int:
     return os.stat(path).st_uid
 
 
+def _dm_x11_server_of_our_session(n: int) -> bool:
+    """A display manager's X server (socket and lock owned by root: LightDM, SDDM or legacy GDM on
+    X11 run Xorg as root, seen with LightDM on Fedora 45 Xfce): ours only while it is alive and
+    logind says a local X11 login session of OUR uid runs on :n.  The greeter's server (logind
+    session of the display manager's user) and another user's session never qualify."""
+    try:
+        if _uid_of(_X11_LOCK % n) != 0:
+            return False
+        with open(_X11_LOCK % n) as f:
+            pid = int(f.read().strip() or "0")
+        if pid <= 0 or not os.path.exists("%s/%d" % (_PROC, pid)):
+            return False                        # stale lock: the server is gone
+    except (OSError, ValueError):
+        return False
+    me = str(os.getuid())
+    base = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
+    for sid in _loginctl(["show-user", me, "-p", "Sessions"], base).get("Sessions", "").split():
+        st = _loginctl(["show-session", sid, "-p", "User", "-p", "Type", "-p", "Display", "-p", "Remote",
+                        "-p", "State"], base)
+        if (st.get("User") == me and st.get("Type") == "x11" and st.get("Remote") != "yes"
+                and st.get("State") in ("active", "online")
+                and re.fullmatch(r":%d(?:\.\d+)?" % n, st.get("Display", ""))):
+            return True
+    return False
+
+
 def _x11_server_is_ours(n: int) -> bool:
     """True if X display :n is one this process may adopt when DISPLAY is unset (see x11_display)."""
     me = os.getuid()
     try:
-        if _uid_of(os.path.join(_X11_DIR, "X%d" % n)) != me:
-            return False                        # another user's server (e.g. the greeter's :0)
+        owner = _uid_of(os.path.join(_X11_DIR, "X%d" % n))
+        if owner != me:
+            # root's: a display manager's server, ours only for our own login session; any other
+            # user's server (e.g. the greeter's :0) never
+            return owner == 0 and me != 0 and _dm_x11_server_of_our_session(n)
         if _uid_of(_X11_LOCK % n) != me:
             return False
         with open(_X11_LOCK % n) as f:
@@ -140,6 +169,8 @@ def x11_display() -> str | None:
     a socket /tmp/.X11-unix/X<n> is adopted only if
       1. the socket and /tmp/.X<n>-lock are owned by our uid -- never another user's server such
          as the login greeter's :0 (connecting there is wrong even when its access control lets us);
+         or both are root's (a display manager's Xorg, e.g. LightDM) and logind says a local X11
+         login session of ours runs on :n (_dm_x11_server_of_our_session; rules 2-3 do not apply);
       2. the lock names a live process of ours (the X server, or the Wayland compositor that
          created the socket for on-demand XWayland: cosmic-comp, mutter, wlroots, KWin all write
          their own pid) -- a stale lock means the server is gone;

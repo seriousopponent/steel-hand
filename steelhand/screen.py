@@ -142,6 +142,59 @@ def _file_tool(argv_tpl: list[str], tmpdir: str, ext: str = "png") -> str:
     return out
 
 
+_LATE_REPLY_WAIT_S = 900.0
+
+
+def _uri_path(uri) -> str | None:
+    if not isinstance(uri, str) or not uri.startswith("file:"):
+        return None
+    return urllib.parse.unquote(urllib.parse.urlparse(uri).path)
+
+
+def _reap_late_portal_reply(bus, handle: str, wait_s: float = _LATE_REPLY_WAIT_S) -> threading.Thread:
+    """A timed-out portal request stays open (its permission dialog must stay answerable).  When
+    the human approves it later, the portal still writes the screenshot -- on GNOME into
+    ~/Pictures -- and nobody would read or delete it.  Wait for that late reply in the background
+    and delete the file.  Returns once the thread listens, so no reply can slip through."""
+    ready = threading.Event()
+
+    def run():
+        ctx = GLib.MainContext.new()
+        ctx.push_thread_default()
+        sub = None
+        try:
+            loop = GLib.MainLoop.new(ctx, False)
+
+            def on_response(_c, _s, _p, _i, _sig, params):
+                try:
+                    code, data = params.unpack()
+                    path = _uri_path(data.get("uri")) if code == 0 else None
+                    if path:
+                        os.unlink(path)
+                except Exception:  # noqa: BLE001
+                    pass
+                loop.quit()
+
+            sub = bus.signal_subscribe("org.freedesktop.portal.Desktop", "org.freedesktop.portal.Request",
+                                       "Response", handle, None, Gio.DBusSignalFlags.NONE, on_response)
+            tsrc = GLib.timeout_source_new(int(wait_s * 1000))
+            tsrc.set_callback(lambda *_a: loop.quit() or False)
+            tsrc.attach(ctx)
+            ready.set()
+            loop.run()
+            tsrc.destroy()
+        finally:
+            ready.set()
+            if sub is not None:
+                bus.signal_unsubscribe(sub)
+            ctx.pop_thread_default()
+
+    t = threading.Thread(target=run, name="steelhand-portal-late-reply", daemon=True)
+    t.start()
+    ready.wait(5)
+    return t
+
+
 # --------------------------------------------------------------------------- backends
 def _portal_capture() -> str:
     """Returns path of PNG written by the portal backend (caller deletes it)."""
@@ -201,6 +254,10 @@ def _portal_capture() -> str:
             loop.run()
         tsrc.destroy()
         if "r" not in result:
+            try:
+                _reap_late_portal_reply(bus, handle)
+            except Exception:  # noqa: BLE001
+                pass
             raise ScreenError("portal Screenshot timed out after %.0fs (if a permission dialog is showing, "
                               "approve the screenshot permission dialog, then retry)" % timeout)
         code, data = result["r"]
@@ -536,10 +593,23 @@ def scaled_size(max_long_edge: int = 1568) -> tuple[int, int]:
 
 
 # --------------------------------------------------------------------------- encode
+def _flatten(pb):
+    """RGBA -> RGB (on black).  JPEG has no alpha, and gdk-pixbuf 2.44 with glycin (Fedora 45)
+    writes an RGBA pixbuf as a GRAYSCALE JPEG, so JPEG encoding always gets an RGB pixbuf."""
+    if not pb.get_has_alpha():
+        return pb
+    flat = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, pb.get_width(), pb.get_height())
+    flat.fill(0x000000FF)
+    pb.composite(flat, 0, 0, pb.get_width(), pb.get_height(), 0, 0, 1, 1,
+                 GdkPixbuf.InterpType.NEAREST, 255)
+    return flat
+
+
 def _encode(pb, fmt: str, quality: int) -> tuple[bytes, str]:
     fmt = (fmt or "jpeg").lower()
     try:
         if fmt in ("jpeg", "jpg"):
+            pb = _flatten(pb)
             ok, data = pb.save_to_bufferv("jpeg", ["quality"], [str(int(max(1, min(100, quality))))])
             mime = "image/jpeg"
         elif fmt == "png":
@@ -607,11 +677,5 @@ def reencode(data: bytes, quality: int = 60) -> tuple[bytes, str, int, int]:
         raise ScreenError("image decode failed: %s" % e.message)
     if pb is None:
         raise ScreenError("image decode failed")
-    if pb.get_has_alpha():
-        flat = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, pb.get_width(), pb.get_height())
-        flat.fill(0x000000FF)
-        pb.composite(flat, 0, 0, pb.get_width(), pb.get_height(), 0, 0, 1, 1,
-                     GdkPixbuf.InterpType.NEAREST, 255)
-        pb = flat
     out, mime = _encode(pb, "jpeg", quality)
     return out, mime, pb.get_width(), pb.get_height()

@@ -424,19 +424,30 @@ def solve(samples: list[dict], monitors: list[dict], reject_outliers: bool = Fal
 
     ``reject_outliers``: drop (at most a quarter of) samples that are off by more
     than MAX_RESIDUAL_PX -- e.g. a motion of the user's own mouse that landed
-    in the measurement window.  -> calibration data dict (without metadata)."""
+    in the measurement window -- after first dropping every sample that sits on the very edge
+    pixel of its window (a clamped pointer, see below).  -> calibration data dict (without
+    metadata)."""
     if not monitors:
         raise CalibrationError("no monitors")
-    pts = []
+    pts, edge = [], []
     for s in samples:
         mon = monitors[s["monitor"]]
-        lx0, ly0, _w, _h = _rect(mon["logical"])
-        pts.append((s["monitor"], s["d"], (lx0 + s["local"][0], ly0 + s["local"][1])))
-    rejected = []
+        lx0, ly0, w, h = _rect(mon["logical"])
+        p = (s["monitor"], s["d"], (lx0 + s["local"][0], ly0 + s["local"][1]))
+        x, y = s["local"]
+        # on the very first/last pixel of its window: a pointer the compositor clamped because the
+        # aimed point lies in a gap of the layout (e.g. right of a smaller monitor stacked above a
+        # wider row), not where the device mapping puts it -- seen on KWin 6.8 with a 4x4 grid
+        (edge if x < 0.5 or y < 0.5 or x > w - 1.5 or y > h - 1.5 else pts).append(p)
+    if edge and reject_outliers and len(pts) >= 6:
+        rejected = [{"d": d, "logical": L, "clamped": True} for _i, d, L in edge]
+    else:
+        pts, rejected = pts + edge, []
+    budget = len(rejected) + len(pts) // 4      # stray events beyond the clamped samples
     while True:
         m, res = solve_affine([(d, L) for _i, d, L in pts])
         if not reject_outliers or res <= MAX_RESIDUAL_PX * 0.5 or \
-                len(rejected) >= len(samples) // 4 or len(pts) <= 6:
+                len(rejected) >= budget or len(pts) <= 6:
             break
         worst = max(pts, key=lambda p: math.dist(apply_affine(m, *p[1]), p[2]))
         pts.remove(worst)
@@ -1529,4 +1540,9 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # `python3 -m steelhand.calibrate` runs this file as __main__, a second copy of the module:
+    # steelhand.input catches steelhand.calibrate.Unreachable, which a Calibration made here would
+    # not raise (seen: the automatic calibration's verification failed on every layout with a gap
+    # between monitors).  Run the canonical module's main instead.
+    from steelhand import calibrate as _canonical
+    sys.exit(_canonical.main())

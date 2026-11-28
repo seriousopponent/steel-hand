@@ -63,6 +63,17 @@ class X11DisplayProbe(unittest.TestCase):
         self.patch_env = clean_env(XDG_RUNTIME_DIR=self.rt)
         self.patch_env.start()
         self.addCleanup(self.patch_env.stop)
+        self.logind: dict = {}         # session id -> properties (scripted logind)
+        p = mock.patch.object(env, "_loginctl", side_effect=self.fake_loginctl)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def fake_loginctl(self, args, base):
+        if args[0] == "show-user":
+            return {"Sessions": " ".join(self.logind)} if args[1] == str(os.getuid()) else {}
+        if args[0] == "show-session":
+            return dict(self.logind.get(args[1], {}))
+        return {}
 
     def server(self, n, pid, foreign=False):
         sp, lp = os.path.join(self.sock, "X%d" % n), os.path.join(self.tmp, ".X%d-lock" % n)
@@ -98,6 +109,29 @@ class X11DisplayProbe(unittest.TestCase):
         dead = subprocess.Popen([sys.executable, "-c", "pass"])
         dead.wait()
         self.server(2, dead.pid)
+        self.assertIsNone(env.x11_display())
+
+    def test_display_manager_server_of_our_x11_session(self):
+        # Fedora 45 Xfce (LightDM): Xorg :0 runs as root, socket and lock are root's; logind says
+        # our session 2 is Type=x11 on Display=:0 -- that server is ours (it was rejected before,
+        # so a stripped-environment start found no session at all)
+        me = str(os.getuid())
+        self.server(0, os.getpid(), foreign=True)          # root-owned, live
+        self.assertIsNone(env.x11_display())               # logind knows nothing yet
+        self.logind = {"2": {"User": me, "Type": "x11", "Display": ":0", "Remote": "no", "State": "active"}}
+        self.assertEqual(env.x11_display(), ":0")
+        for bad in ({"User": "975"}, {"Type": "wayland"}, {"Display": ":1"}, {"Remote": "yes"},
+                    {"State": "closing"}):
+            self.logind["2"] = {"User": me, "Type": "x11", "Display": ":0", "Remote": "no", "State": "active", **bad}
+            self.assertIsNone(env.x11_display(), bad)
+
+    def test_display_manager_server_stale_lock_is_skipped(self):
+        import subprocess
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        self.server(0, dead.pid, foreign=True)
+        self.logind = {"2": {"User": str(os.getuid()), "Type": "x11", "Display": ":0", "Remote": "no",
+                             "State": "active"}}
         self.assertIsNone(env.x11_display())
 
     def test_server_of_another_session_runtime_dir_is_skipped(self):
