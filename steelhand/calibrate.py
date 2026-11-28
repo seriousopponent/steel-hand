@@ -858,6 +858,24 @@ class _FileLock:
 
 
 # ------------------------------------------------------------- GTK runner --
+def gdk_target_areas(disp) -> tuple[list[dict], list[int]]:
+    """GDK monitors as target areas: mirrored / cloned monitors (a logical rectangle within another's)
+    count once, like steelhand.env.merge_mirrored.  -> (monitors, GDK monitor index of each)."""
+    gmons: list[dict] = []
+    gidx: list[int] = []
+    for i in range(disp.get_n_monitors()):
+        m = disp.get_monitor(i)
+        g = m.get_geometry()
+        gmons.append({"name": m.get_model() or f"monitor-{i}", "logical": [g.x, g.y, g.width, g.height],
+                      "scale": m.get_scale_factor(), "primary": bool(m.is_primary()), "_gdk": i})
+    from . import env
+    as_px = [{"name": str(k), "x": gm["logical"][0], "y": gm["logical"][1], "width": gm["logical"][2],
+              "height": gm["logical"][3], "primary": gm["primary"], "scale": gm["scale"]} for k, gm in enumerate(gmons)]
+    keep = [int(a["name"]) for a in env.merge_mirrored(as_px, tol=0.5)]
+    gidx = [gmons[k].pop("_gdk") for k in keep]
+    return [gmons[k] for k in keep], gidx
+
+
 def _pair_monitors(gdk_mons: list[dict], pix_mons: list[dict]) -> tuple[list[dict], str]:
     """Attach screenshot-pixel rectangles to GDK (logical) monitors."""
     if pix_mons and len(pix_mons) == len(gdk_mons):
@@ -947,12 +965,7 @@ def _run(points, timeout, write, path, stopped, auto, verify) -> dict:
     if not ok:
         raise CalibrationError(f"uinput is not available: {why}")
     disp = Gdk.Display.get_default()
-    gmons = []
-    for i in range(disp.get_n_monitors()):
-        m = disp.get_monitor(i)
-        g = m.get_geometry()
-        gmons.append({"name": m.get_model() or f"monitor-{i}", "logical": [g.x, g.y, g.width, g.height],
-                      "scale": m.get_scale_factor(), "primary": bool(m.is_primary())})
+    gmons, gidx = gdk_target_areas(disp)
     if not gmons:
         raise CalibrationError("GDK reports no monitors")
     pix = current_monitors()
@@ -1007,7 +1020,7 @@ def _run(points, timeout, write, path, stopped, auto, verify) -> dict:
 
         w.connect("window-state-event", on_state)
         # (no present(): COSMIC moves an activated window to the active output)
-        w.fullscreen_on_monitor(w.get_screen(), i)
+        w.fullscreen_on_monitor(w.get_screen(), gidx[i])
         w.show_all()
         windows.append(w)
 
@@ -1259,7 +1272,7 @@ def _run(points, timeout, write, path, stopped, auto, verify) -> dict:
                 def refix(ks=wrong):
                     for k in ks:
                         windows[k].unfullscreen()
-                        windows[k].fullscreen_on_monitor(windows[k].get_screen(), k)
+                        windows[k].fullscreen_on_monitor(windows[k].get_screen(), gidx[k])
                     return False
                 GLib.idle_add(refix)
                 time.sleep(1.0)

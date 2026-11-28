@@ -35,10 +35,9 @@ def out(d):
 def main():
     max_s = float(sys.argv[sys.argv.index("--max-seconds") + 1]) if "--max-seconds" in sys.argv else 300.0
     disp = Gdk.Display.get_default()
-    gmons = []
-    for i in range(disp.get_n_monitors()):
-        g = disp.get_monitor(i).get_geometry()
-        gmons.append({"name": f"monitor-{i}", "logical": [g.x, g.y, g.width, g.height]})
+    gmons, gidx = calibrate.gdk_target_areas(disp)     # mirrored monitors: one target area
+    for k, g in enumerate(gmons):
+        g["name"] = f"monitor-{gidx[k]}"
     mons, _src = calibrate._pair_monitors(gmons, env.monitors())  # noqa: SLF001
     ready = set()
     wins = []
@@ -83,7 +82,7 @@ def main():
                     GLib.timeout_add(500, check_placement, 0)
             return False
         w.connect("window-state-event", on_state)
-        w.fullscreen_on_monitor(w.get_screen(), i)
+        w.fullscreen_on_monitor(w.get_screen(), gidx[i])
         w.show_all()
         wins.append(w)
 
@@ -100,7 +99,7 @@ def main():
             for k, w in enumerate(wins):
                 if placed[k] != k:
                     w.unfullscreen()
-                    w.fullscreen_on_monitor(w.get_screen(), k)
+                    w.fullscreen_on_monitor(w.get_screen(), gidx[k])
             GLib.timeout_add(1000, check_placement, attempt + 1)
             return False
         out({"t": "ready", "monitors": mons, "placed": placed})
@@ -113,7 +112,7 @@ def main():
             if c == "hide":
                 w.hide()
             elif c == "show":
-                w.fullscreen_on_monitor(w.get_screen(), idx)
+                w.fullscreen_on_monitor(w.get_screen(), gidx[idx])
                 w.show_all()
         out({"t": "ack", "cmd": c})
         return False

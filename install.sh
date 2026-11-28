@@ -15,6 +15,7 @@ DO_CD=1
 DO_CX=1
 DO_SKILL=1
 DO_UDEV=0
+DO_GNOME_EXT=0
 DO_SELFTEST=1
 PURGE=0
 
@@ -57,6 +58,10 @@ it with Claude Code, Claude Desktop and Codex / ChatGPT desktop.
                         (otherwise they are only printed when access is missing).
                         Without /dev/uinput, Steel Hand falls back to X11 XTEST on X11 sessions.
   --no-selftest         Do not run `steel-hand --selftest` at the end
+  --gnome-extension     Also install and enable the OPTIONAL Steel Hand GNOME Shell extension
+                        (window list, focus_window and the real pointer position on GNOME Wayland,
+                        where Mutter offers apps no other way). Never installed without this flag.
+                        Takes effect after logging out and back in.
   -h, --help            This help
 
 Environment: HOME, XDG_DATA_HOME, XDG_CONFIG_HOME, CODEX_HOME are honoured.
@@ -77,6 +82,7 @@ and the agent skill.
   --no-codex            Leave Codex / ChatGPT desktop registration alone
   --only <client>       Unregister only one client: claude-code | claude-desktop | codex
   --no-skill            Leave the agent skill in place
+                        (the optional GNOME Shell extension is removed when present)
   --purge               Also delete ${XDG_CONFIG_HOME:-~/.config}/steel-hand (kill-switch file,
                         calibration) and ~/.local/state/steel-hand (action log, server logs: the
                         server always writes there; $XDG_STATE_HOME/steel-hand too if set)
@@ -109,6 +115,7 @@ parse_args() {
       --no-skill) DO_SKILL=0 ;;
       --udev) DO_UDEV=1 ;;
       --no-selftest) DO_SELFTEST=0 ;;
+      --gnome-extension) DO_GNOME_EXT=1 ;;
       --purge) PURGE=1 ;;
       -h|--help)
         if [ "$MODE" = uninstall ]; then usage_uninstall; else usage_install; fi
@@ -146,6 +153,9 @@ setup_paths() {
   LINK="$BIN_DIR/steel-hand"
   SKILL_SRC="$SRC/skills/steel-hand"
   SKILL_DST="$CLAUDE_DIR/skills/steel-hand"
+  GEXT_UUID="steel-hand@steelhand.local"
+  GEXT_SRC="$SRC/extensions/gnome/$GEXT_UUID"
+  GEXT_DST="$DATA_HOME/gnome-shell/extensions/$GEXT_UUID"
 }
 
 # --------------------------------------------------------------------------- python
@@ -631,7 +641,7 @@ install_copy() {
     run mkdir -p "$DATA_HOME"
     run rm -rf "$stage"
     run mkdir "$stage"
-    for item in steelhand bin packaging skills README.md README.tr.md LICENSE install.sh uninstall.sh; do
+    for item in steelhand bin packaging skills extensions README.md README.tr.md LICENSE install.sh uninstall.sh; do
       if [ -e "$SRC/$item" ]; then
         run cp -R "$SRC/$item" "$stage/"
       else
@@ -753,6 +763,79 @@ install_skill() {
   run mkdir -p "$SKILL_DST"
   run cp -R "$SKILL_SRC/." "$SKILL_DST/"
   add_summary "${label}$SKILL_DST"
+}
+
+# --------------------------------------------------------------------------- GNOME extension (opt-in)
+# gsettings list edit: gext_list add|remove UUID  (prints the new GVariant string array)
+gext_list() {
+  local cur
+  cur="$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || true)"
+  "$EDIT_PY" - "$1" "$2" "$cur" <<'PYEOF'
+import ast, sys
+op, uuid, cur = sys.argv[1], sys.argv[2], sys.argv[3].strip()
+if cur.startswith("@as "):
+    cur = cur[4:]
+try:
+    items = [str(x) for x in ast.literal_eval(cur or "[]")]
+except (ValueError, SyntaxError):
+    sys.exit(3)
+items = [x for x in items if x != uuid] + ([uuid] if op == "add" else [])
+print("[" + ", ".join("'%s'" % x.replace("\\", "\\\\").replace("'", "\\'") for x in items) + "]")
+PYEOF
+}
+
+gnome_extension_step() {
+  local label="gnome ext:      "
+  if [ "$DO_GNOME_EXT" = 0 ]; then
+    if [ -d "$GEXT_DST" ]; then add_summary "${label}installed earlier ($GEXT_DST), left as it is"; fi
+    return
+  fi
+  [ -f "$GEXT_SRC/metadata.json" ] && [ -f "$GEXT_SRC/extension.js" ] || die "extension sources missing: $GEXT_SRC"
+  say "installing the Steel Hand GNOME Shell extension into $GEXT_DST"
+  run mkdir -p "$(dirname "$GEXT_DST")"
+  run rm -rf "$GEXT_DST"
+  run mkdir -p "$GEXT_DST"
+  run cp "$GEXT_SRC/metadata.json" "$GEXT_SRC/extension.js" "$GEXT_DST/"
+  local how=""
+  if command -v gnome-extensions >/dev/null 2>&1 && [ "$DRY" = 0 ] \
+      && gnome-extensions enable "$GEXT_UUID" >/dev/null 2>&1; then
+    how="enabled"
+  elif command -v gsettings >/dev/null 2>&1; then
+    local new
+    if new="$(gext_list add "$GEXT_UUID")"; then
+      run gsettings set org.gnome.shell enabled-extensions "$new"
+      how="enabled in org.gnome.shell enabled-extensions"
+    fi
+  fi
+  if [ -z "$how" ]; then
+    add_summary "${label}copied to $GEXT_DST, NOT enabled (no gnome-extensions / gsettings)"
+    add_note "Enable the GNOME extension after logging in again: gnome-extensions enable $GEXT_UUID"
+    return
+  fi
+  add_summary "${label}$GEXT_DST ($how; active after you log out and back in)"
+  if [ "$(gsettings get org.gnome.shell disable-user-extensions 2>/dev/null || true)" = "true" ]; then
+    add_note "GNOME has user extensions switched off (org.gnome.shell disable-user-extensions); the Steel Hand extension stays inactive until you switch them on (Extensions app)."
+  fi
+  add_note "GNOME Shell on Wayland loads a newly installed extension only at login: log out and back in, then check with: steel-hand --doctor"
+}
+
+remove_gnome_extension() {
+  local label="gnome ext:      "
+  if [ ! -f "$GEXT_DST/metadata.json" ] || ! grep -q "\"$GEXT_UUID\"" "$GEXT_DST/metadata.json"; then
+    add_summary "${label}not present"
+    return
+  fi
+  if command -v gnome-extensions >/dev/null 2>&1 && [ "$DRY" = 0 ]; then
+    gnome-extensions disable "$GEXT_UUID" >/dev/null 2>&1 || true
+  fi
+  if command -v gsettings >/dev/null 2>&1; then
+    local new
+    if new="$(gext_list remove "$GEXT_UUID")"; then
+      run gsettings set org.gnome.shell enabled-extensions "$new"
+    fi
+  fi
+  run rm -rf "$GEXT_DST"
+  add_summary "${label}removed $GEXT_DST"
 }
 
 uinput_writable() { [ -r "$UINPUT_DEV" ] && [ -w "$UINPUT_DEV" ]; }
@@ -973,6 +1056,7 @@ main() {
     register_claude_desktop
     register_codex
     install_skill
+    gnome_extension_step
     uinput_step
     selftest_step
   else
@@ -980,6 +1064,7 @@ main() {
     unregister_claude_desktop
     unregister_codex
     remove_skill
+    remove_gnome_extension
     unlink_launcher
     purge_data
     udev_removal

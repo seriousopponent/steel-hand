@@ -73,6 +73,8 @@ class ScaledSizeMath(unittest.TestCase):
             screen._fit(10, 10, 0)
 
 
+@unittest.skipUnless(os.environ.get("STEELHAND_LIVE") == "1",
+                     "live screen test: set STEELHAND_LIVE=1 (captures the real desktop, may call the portal)")
 class LiveScreen(unittest.TestCase):
     def setUp(self):
         self.before = set(_leftovers())
@@ -186,6 +188,9 @@ class FakeToolsCase(unittest.TestCase):
         bus = mock.patch.object(screen, "_bus_name_owned", return_value=True)  # never ask the host's bus
         bus.start()
         self.addCleanup(bus.stop)
+        icc = mock.patch.object(screen, "_image_copy_available", return_value=False)  # never capture the host
+        icc.start()
+        self.addCleanup(icc.stop)
 
     def _reset(self):
         screen._active = None
@@ -477,7 +482,8 @@ class DoctorProbe(FakeToolsCase):
         r, w = os.pipe()
         self.addCleanup(os.close, r)
         with mock.patch.object(screen, "screen_size", timed_out), mock.patch.object(screen, "_late_threads", []), \
-                mock.patch.object(screen, "_LATE_REPLY_WAIT_S", screen._LATE_REPLY_WAIT_S):
+                mock.patch.object(screen, "_LATE_REPLY_WAIT_S", screen._LATE_REPLY_WAIT_S), \
+                mock.patch.object(screen, "_IN_HELPER", False):
             child = threading.Thread(target=screen._probe_main, args=(w, 1568), daemon=True)
             child.start()
             res = json.loads(os.read(r, 65536).decode())
@@ -518,6 +524,7 @@ class PortalMessages(unittest.TestCase):
                 return GLib.Variant("(o)", ("/org/freedesktop/portal/desktop/request/x/y",))
 
         with mock.patch.object(screen.Gio, "bus_get_sync", return_value=Bus()), \
+                mock.patch.object(screen, "_broker_wanted", return_value=False), \
                 mock.patch.object(screen, "_portal_timeout", return_value=1):
             with self.assertRaises(screen.ScreenError) as cm:
                 screen._portal_capture()
@@ -547,6 +554,7 @@ class PortalMessages(unittest.TestCase):
         self.addCleanup(shutil.rmtree, d, True)
         shot = os.path.join(d, "Screenshot.png")
         with mock.patch.object(screen.Gio, "bus_get_sync", return_value=Bus()), \
+                mock.patch.object(screen, "_broker_wanted", return_value=False), \
                 mock.patch.object(screen, "_portal_timeout", return_value=0.2), \
                 mock.patch.object(screen, "_LATE_REPLY_WAIT_S", 5.0):
             with self.assertRaises(screen.ScreenError):
@@ -650,3 +658,44 @@ class DiagnosticsAndStdout(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ImageCopyBackend(unittest.TestCase):
+    """The built-in ext-image-copy-capture backend: stitching and chain position (no compositor)."""
+
+    def out(self, name, rect, size, color, order="bgra"):
+        w, h = size
+        px = bytes((color[2], color[1], color[0], 255)) if order == "bgra" else bytes(color + (255,))
+        return {"name": name, "rect": rect, "size": size, "order": order, "stride": w * 4, "data": px * (w * h)}
+
+    def test_stitches_outputs_like_a_full_desktop_capture(self):
+        from steelhand import _wl
+        outs = [self.out("A", (0, 0, 40, 20), (80, 40), (255, 0, 0)),          # scale 2
+                self.out("B", (40, 0, 30, 10), (30, 10), (0, 0, 255), "rgba")]   # scale 1 -> upscaled
+        with mock.patch.object(_wl, "capture_outputs", return_value=outs):
+            pb = screen._image_copy_capture("/nonexistent")
+        self.assertEqual((pb.get_width(), pb.get_height()), (140, 40))
+        px = pb.get_pixels()
+        rs = pb.get_rowstride()
+
+        def at(x, y):
+            return tuple(px[y * rs + x * 3:y * rs + x * 3 + 3])
+        self.assertEqual(at(10, 10), (255, 0, 0))
+        self.assertEqual(at(100, 10), (0, 0, 255))
+        self.assertEqual(at(100, 30), (0, 0, 0))                      # below B: outside every output
+
+    def test_unavailable_becomes_screen_error(self):
+        from steelhand import _wl
+        with mock.patch.object(_wl, "capture_outputs", side_effect=_wl.Unavailable("compositor lacks x")):
+            with self.assertRaises(screen.ScreenError):
+                screen._image_copy_capture("/nonexistent")
+
+    def test_chain_position(self):
+        self.assertEqual(screen._WAYLAND_REST[0], "ext-image-copy")
+        self.assertEqual(screen._WAYLAND_CHAINS["wlroots"], ["grim", "ext-image-copy", "portal"])
+        self.assertNotIn("ext-image-copy", screen._WAYLAND_CHAINS["gnome"] + screen._WAYLAND_CHAINS["kde"])
+
+    def test_rgb_conversion(self):
+        from steelhand import _wl
+        self.assertEqual(_wl.to_rgb(bytes([1, 2, 3, 255, 4, 5, 6, 255]), "bgra", 8, 2, 1), bytes([3, 2, 1, 6, 5, 4]))
+        self.assertEqual(_wl.to_rgb(bytes([1, 2, 3, 9, 0, 0, 0, 0]), "rgba", 8, 1, 1), bytes([1, 2, 3]))

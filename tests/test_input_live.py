@@ -328,11 +328,18 @@ class TestInputLive(unittest.TestCase):
         per = r["dy=+3"]["sum_dy"] / 3
         r["gtk_units_per_notch"] = per
         self.assertGreater(per, 0)                      # dy>0 => scroll down
-        self.assertEqual(r["dy=+3"]["events"], 3)       # spread: one event per notch
+        # spread: one event per notch, plus (where the compositor passes it on) the 1/120-notch lead-in
+        # that every scroll action starts with (input._prime_valuator)
+        self.assertIn(r["dy=+3"]["events"], (3, 4))
         self.assertAlmostEqual(r["dy=-2"]["sum_dy"], -2 * per, delta=0.05)
         self.assertAlmostEqual(r["dx=+2"]["sum_dx"], 2 * per, delta=0.05)   # dx>0 => right
         self.assertAlmostEqual(r["dx=-1"]["sum_dx"], -1 * per, delta=0.05)
-        self.assertAlmostEqual(r["dy=+0.5"]["sum_dy"], 0.5 * per, delta=0.05)
+        # GTK3 on Wayland binds wl_seat < 8 (no axis_value120): the compositor turns the high-resolution
+        # wheel into whole-notch steps from its running total (GNOME: rounded at half a notch, wlroots:
+        # once a whole notch built up), so half a notch arrives as 0 or 1 notch there, never as 0.5
+        half = r["dy=+0.5"]["sum_dy"]
+        self.assertTrue(any(abs(half - k * per) <= 0.05 for k in ((0, 1) if os.environ.get("WAYLAND_DISPLAY")
+                                                                    else (0.5,))), (half, per))
         self.assertAlmostEqual(r["dy=-2"]["sum_dx"], 0, delta=0.01)
         self.assertAlmostEqual(r["dx=+2"]["sum_dy"], 0, delta=0.01)
 

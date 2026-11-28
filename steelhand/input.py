@@ -30,12 +30,14 @@ there instead of jumping back to the last point WE moved to:
 
 * X11 (XTEST backend, or uinput in an X11 session): XQueryPointer on the root window;
 * Wayland: an ext-image-copy-capture-v1 cursor session (steelhand._wl.CursorLocator;
-  ~0.05-0.5 ms, no focus change, nothing captured) -- COSMIC, recent wlroots/KDE/niri;
+  ~0.05-0.5 ms, no focus change, nothing captured) -- COSMIC, recent wlroots/niri; where the
+  compositor lacks it: KWin scripting (KDE Plasma, ~1.5 ms) or the optional Steel Hand GNOME
+  Shell extension, both over D-Bus (steelhand.deskbridge.CursorLocator);
 * ``set_position_provider(fn)`` replaces the built-in query (fn() -> (nx, ny) or None,
   must be fast and must not raise); ``set_position_provider(None)`` or
   ``STEELHAND_POINTER_QUERY=0`` disables it.
 The query is skipped when our own last move/query is < 150 ms old.  Where the real
-position cannot be learned (GNOME Wayland, no protocol), the glide starts from the last
+position cannot be learned (GNOME Wayland without the extension), the glide starts from the last
 point we moved to (the screen centre before the first move): if the human moved the
 mouse meanwhile, the first glide sample jumps back to that point -- unavoidable there.
 
@@ -115,6 +117,8 @@ _INTER_CLICK = 0.07        # between clicks of a double/triple click (well < 400
 _KEY_GAP = 0.012           # between key events of a combo
 _KEY_HOLD_MAX = 0.03       # never hold a typed key longer (repeat delay is >= 200 ms)
 _SCROLL_GAP = 0.025        # between wheel notches
+_PRIME_GAP = 0.012         # after the 1/120-notch lead-in wheel event (see _prime_valuator)
+_LOCATOR_RETRY_S = 30.0    # an unavailable cursor query is tried again after this long (extension enabled)
 _PASTE_SETTLE = 0.6        # after the paste shortcut, before restoring the clipboard
 _KEYMAP_TTL = 2.0          # re-detect the layout this often (cheap; catches layout switches)
 _X11_MAX_EVDEV = 247       # X11 keycodes are 8..255
@@ -488,7 +492,9 @@ class InputController:
         # real pointer position
         self._pos_provider = position_provider
         self._pos_t = -1e9            # when _pos was last confirmed (our move or a query)
-        self._locator = None          # steelhand._wl.CursorLocator (Wayland)
+        self._locator = None          # steelhand._wl.CursorLocator / deskbridge.CursorLocator (Wayland)
+        self._locator_method = ""
+        self._locator_err_t = 0.0     # when the last attempt failed (retried after _LOCATOR_RETRY_S)
         self._locator_err: str | None = None
         self._xq = None               # query-only X connection (uinput on X11)
         self._xwc = None              # XTEST connection for whole wheel notches (uinput on X11), False: none
@@ -617,16 +623,23 @@ class InputController:
     def _get_locator(self):
         """The Wayland CursorLocator, or None where it is not supported.  Never raises."""
         if self._locator is None:
-            if self._locator_err is not None:
+            if self._locator_err is not None and self._clock() - self._locator_err_t < _LOCATOR_RETRY_S:
                 return None
             from . import _wl
             try:
                 self._locator = _wl.CursorLocator()
-            except Exception as e:  # noqa: BLE001 - not supported here: remember why
-                self._locator_err = f"{type(e).__name__}: {e}"
-                self._pos_stats["error"] = ("Wayland cursor query unavailable: "
-                                            + self._locator_err)
-                return None
+                self._locator_method = "ext-image-copy-capture cursor session"
+            except Exception as e:  # noqa: BLE001 - not supported here: try the D-Bus bridges
+                try:
+                    from . import deskbridge
+                    self._locator = deskbridge.CursorLocator()
+                    self._locator_method = self._locator.br.method + " (D-Bus)"
+                except Exception as e2:  # noqa: BLE001 - not supported here: remember why
+                    self._locator_err = f"{type(e).__name__}: {e}; D-Bus bridge: {e2}"
+                    self._locator_err_t = self._clock()
+                    self._pos_stats["error"] = ("Wayland cursor query unavailable: "
+                                                + self._locator_err)
+                    return None
         return self._locator
 
     def _drop_locator(self, why: str):
@@ -641,7 +654,7 @@ class InputController:
         """CursorLocator.query_detail() (Wayland), or None.  Never raises."""
         if self._get_locator() is None:
             return None
-        self._pos_stats["method"] = "ext-image-copy-capture cursor session"
+        self._pos_stats["method"] = self._locator_method
         try:
             return self._locator.query_detail()
         except Exception as e:  # noqa: BLE001 - connection lost: retry with a new one later
@@ -2056,8 +2069,10 @@ class InputController:
         self._held_drag(code, held)
 
     def scroll(self, nx: float, ny: float, dx: float = 0, dy: float = 0, *,
-               instant: bool = False, at_cursor: bool = False) -> None:
-        """``at_cursor``: see click."""
+               instant: bool = False, at_cursor: bool = False) -> dict:
+        """``at_cursor``: see click.  -> what was really sent: {"dx", "dy" (notches, after rounding to
+        1/120 or, without high-resolution wheel support, to whole notches), "hires": bool,
+        "path": "uinput" | "xtest-buttons" | "xtest"}."""
         try:
             dx, dy = float(dx or 0), float(dy or 0)
         except (TypeError, ValueError):
@@ -2093,13 +2108,16 @@ class InputController:
                 wheel = self._x11_wheel() or dev
             self._glide(nx, ny, instant)
             self._sleep(_MOVE_SETTLE)
-            if wheel is not dev:
+            via_xtest = wheel is not dev
+            if via_xtest:
                 self._x11_pointer_settled(wheel)
                 dev = wheel
             for axis_lo, axis_hi, total in plan:
                 if not total:
                     continue
                 sign = 1 if total > 0 else -1
+                if hires and not via_xtest:
+                    self._prime_valuator(dev, axis_hi, sign)
                 remaining = abs(total)
                 acc = 0
                 while remaining > 0:
@@ -2113,6 +2131,22 @@ class InputController:
                     self._emit(dev, ev)
                     if remaining:
                         self._sleep(_SCROLL_GAP)
+            sent = {axis: t / _ui.HI_RES_PER_NOTCH for axis, _hi, t in plan}
+            return {"dy": -sent[_ui.REL_WHEEL], "dx": sent[_ui.REL_HWHEEL], "hires": hires,
+                    "path": "xtest-buttons" if via_xtest else ("uinput" if hires else "xtest")}
+
+    def _prime_valuator(self, dev, axis_hi: int, sign: int):
+        """X11 clients that read the wheel as XI2 smooth-scroll valuators (GTK3 on Xorg, and on Wayland
+        through Xwayland) take the FIRST valuator event after the pointer entered their window, or
+        after the master device switched slaves, only as the baseline for later deltas: that event's
+        amount is lost (measured: every scroll action's first event, 1 whole notch or a fraction,
+        arrived as 0 in an Xwayland GTK3 window on GNOME 51).  So each axis starts with a lead-in
+        of ONE high-resolution unit (1/120 notch) in the scroll direction: such a client drops the
+        lead-in instead of real scrolling, every other client gets 1/120 notch extra.  (A +1/-1 pair
+        would net zero there but reverses the direction, which resets Mutter's whole-notch
+        accumulator for GTK3 Wayland windows: 0.5 then became 1 every time instead of 1, 0, 1...)"""
+        self._emit(dev, [(_ui.EV_REL, axis_hi, sign)])
+        self._sleep(_PRIME_GAP)
 
     def _x11_wheel(self):
         """XTEST pointer used for whole wheel notches next to the uinput devices (X11 only), or

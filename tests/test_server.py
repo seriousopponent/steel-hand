@@ -1833,3 +1833,27 @@ class TestIndicatorBannerGate(unittest.TestCase):
     def test_capture_waits_for_the_banner_before_hiding(self):
         self.s._capture(lambda: self.events.append(("capture",)))
         self.assertEqual(self.events, [("wait_clear",), ("hidden",), ("capture",)])
+
+
+class ScrollText(unittest.TestCase):
+    """The scroll reply says what really went out (A3)."""
+
+    def setUp(self):
+        global server
+        from steelhand import server
+
+    def test_whole_notches_only_path_says_so(self):
+        t = server._scroll_text("down", 0.5, "", {"dy": 1.0, "dx": 0.0, "hires": False, "path": "xtest"})
+        self.assertIn("by 1 whole notch ", t)
+        self.assertIn("asked 0.5", t)
+        self.assertNotIn("by 0.5", t)
+
+    def test_fraction_names_the_high_resolution_steps(self):
+        t = server._scroll_text("up", 0.25, "", {"dy": -0.25, "dx": 0.0, "hires": True, "path": "uinput"})
+        self.assertIn("sent as 30/120 high-resolution", t)
+        self.assertIn("whole notches", t)
+
+    def test_whole_notch_plain(self):
+        self.assertEqual(server._scroll_text("left", 2, "", {"dx": -2.0, "dy": 0.0, "hires": True, "path": "uinput"}),
+                         "Scrolled left by 2 notches.")
+        self.assertEqual(server._scroll_text("left", 2, "", None), "Scrolled left by 2 notches.")

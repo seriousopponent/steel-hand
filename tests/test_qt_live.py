@@ -564,6 +564,26 @@ class TestQtWayland(QtLiveTests, unittest.TestCase):
         return {"app_env": app_env, "app_args": [], "server_env": senv}
 
 
+@unittest.skipUnless(LIVE, "live Qt test: set STEELHAND_LIVE=1 (injects real input!)")
+class TestQtX11Session(QtLiveTests, unittest.TestCase):
+    """Qt/xcb on the live X11 desktop session (Xorg), Steel Hand with its default backends."""
+    CONFIG = "x11-session"
+    PLATFORM = "xcb"
+
+    @classmethod
+    def configure(cls, qt_platform, plugins):
+        from steelhand import env
+        if env.session_type() != "x11" or not os.environ.get("DISPLAY"):
+            raise unittest.SkipTest("not an X11 session")
+        senv = dict(os.environ)
+        for k in ("STEELHAND_DISABLED", "STEELHAND_FAKE_BACKENDS", "STEELHAND_INDICATOR",
+                  "STEELHAND_AUTO_SCREENSHOT", "STEELHAND_POINTER_INSTANT", "STEELHAND_INPUT_BACKEND",
+                  "STEELHAND_SCREENSHOT_BACKEND", "STEELHAND_SESSION_TYPE"):
+            senv.pop(k, None)
+        senv["STEELHAND_INDICATOR_POSITION"] = "bottom"
+        return {"app_env": dict(os.environ), "app_args": [], "server_env": senv}
+
+
 @unittest.skipUnless(LIVE, "live Qt test: set STEELHAND_LIVE=1 (opens a nested X server window briefly)")
 class TestQtNestedX(QtLiveTests, unittest.TestCase):
     """Qt/xcb inside a private nested X server; Steel Hand forced onto XTEST + Xlib + X11 clipboard."""

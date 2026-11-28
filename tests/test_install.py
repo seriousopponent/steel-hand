@@ -128,7 +128,7 @@ class InstallBase(unittest.TestCase):
             s = os.path.join(ROOT, item)
             if os.path.exists(s):
                 shutil.copy2(s, dst)
-        for d in ("steelhand", "bin", "skills", "packaging"):
+        for d in ("steelhand", "bin", "skills", "packaging", "extensions"):
             s = os.path.join(ROOT, d)
             if os.path.isdir(s):
                 shutil.copytree(s, os.path.join(dst, d), ignore=shutil.ignore_patterns("__pycache__"))
@@ -681,3 +681,76 @@ class TestUninstall(InstallBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GnomeExtensionInstall(InstallBase):
+    """--gnome-extension (opt-in only): copies the extension, enables it through fakes of gsettings /
+    gnome-extensions (the real ones are never run), and uninstall removes it again."""
+    UUID = "steel-hand@steelhand.local"
+
+    def setUp(self):
+        super().setUp()
+        self.gs_state = os.path.join(self.tmp, "gsettings-enabled")
+        with open(self.gs_state, "w") as f:
+            f.write("['other@x.org']")
+        self.gs_log = os.path.join(self.tmp, "gsettings.log")
+        gs = os.path.join(self.fakebin, "gsettings")
+        with open(gs, "w") as f:
+            f.write('#!/bin/bash\necho "$*" >> %s\n'
+                    'if [ "$1 $3" = "get enabled-extensions" ]; then cat %s; echo; exit 0; fi\n'
+                    'if [ "$1 $3" = "set enabled-extensions" ]; then printf "%%s" "$4" > %s; exit 0; fi\n'
+                    'if [ "$1 $3" = "get disable-user-extensions" ]; then echo false; exit 0; fi\nexit 1\n'
+                    % (_sq(self.gs_log), _sq(self.gs_state), _sq(self.gs_state)))
+        os.chmod(gs, 0o755)
+        ge = os.path.join(self.fakebin, "gnome-extensions")
+        with open(ge, "w") as f:       # like a running shell that does not know a just-copied extension yet
+            f.write('#!/bin/bash\necho "Extension does not exist" >&2\nexit 2\n')
+        os.chmod(ge, 0o755)
+        self.dst = os.path.join(self.home, ".local", "share", "gnome-shell", "extensions", self.UUID)
+
+    def enabled(self):
+        with open(self.gs_state) as f:
+            return f.read()
+
+    def test_not_installed_without_the_flag(self):
+        self.install()
+        self.assertFalse(os.path.exists(self.dst))
+        self.assertFalse(os.path.exists(self.gs_log))
+
+    def test_install_enable_and_uninstall(self):
+        r = self.install("--gnome-extension")
+        self.assertTrue(os.path.isfile(os.path.join(self.dst, "metadata.json")))
+        self.assertTrue(os.path.isfile(os.path.join(self.dst, "extension.js")))
+        self.assertEqual(self.enabled(), "['other@x.org', '%s']" % self.UUID)
+        self.assertIn("log out and back in", r.stdout)
+        self.install("--gnome-extension")                       # idempotent: listed once
+        self.assertEqual(self.enabled().count(self.UUID), 1)
+        self.uninstall()
+        self.assertFalse(os.path.exists(self.dst))
+        self.assertEqual(self.enabled(), "['other@x.org']")
+
+    def test_dry_run_changes_nothing(self):
+        r = self.install("--gnome-extension", "--dry-run")
+        self.assertFalse(os.path.exists(self.dst))
+        self.assertEqual(self.enabled(), "['other@x.org']")
+        self.assertIn("[dry-run]", r.stdout)
+
+
+class GnomeExtensionSource(unittest.TestCase):
+    """The extension exposes exactly four methods and no way to run code."""
+    DIR = os.path.join(ROOT, "extensions", "gnome", "steel-hand@steelhand.local")
+
+    def test_interface_is_minimal(self):
+        import re
+        from steelhand import deskbridge
+        with open(os.path.join(self.DIR, "extension.js")) as f:
+            js = f.read()
+        with open(os.path.join(self.DIR, "metadata.json")) as f:
+            meta = json.load(f)
+        self.assertEqual(meta["uuid"], deskbridge.EXT_UUID)
+        self.assertNotIn("session-modes", meta)                 # never active on the lock screen
+        self.assertEqual(set(re.findall(r'<method name="(\w+)"', js)), {"Version", "ListWindows", "Activate", "Pointer"})
+        self.assertIn('<interface name="%s">' % deskbridge.EXT_IFACE, js)
+        self.assertIn("const PATH = '%s';" % deskbridge.EXT_PATH, js)
+        for bad in ("eval(", "Function(", "Shell.Eval", "spawn", "GLib.spawn", "Clutter.VirtualInputDevice"):
+            self.assertNotIn(bad, js)

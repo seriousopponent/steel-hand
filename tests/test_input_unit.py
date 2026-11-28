@@ -138,13 +138,22 @@ class TestX11Wheel(unittest.TestCase):
         c = self.make()
         c.scroll(0.5, 0.5, dy=0.5, instant=True)
         self.assertEqual(c._xw.ev, [])
-        self.assertEqual(self.rel(c._ptr.ev), [(ui.REL_WHEEL_HI_RES, -60)])
+        # a 1/120 lead-in first: XI2 clients that take the first valuator event as a baseline drop it
+        self.assertEqual(self.rel(c._ptr.ev), [(ui.REL_WHEEL_HI_RES, -1), (ui.REL_WHEEL_HI_RES, -60)])
 
     def test_wayland_and_missing_xtest_use_uinput(self):
         for kw in ({"session": "wayland"}, {"xtest": False}):
             c = self.make(**kw)
             c.scroll(0.5, 0.5, dy=2, instant=True)
-            self.assertEqual(self.rel(c._ptr.ev), [(ui.REL_WHEEL_HI_RES, -120), (ui.REL_WHEEL, -1)] * 2, kw)
+            self.assertEqual(self.rel(c._ptr.ev),
+                             [(ui.REL_WHEEL_HI_RES, -1)] + [(ui.REL_WHEEL_HI_RES, -120), (ui.REL_WHEEL, -1)] * 2, kw)
+
+    def test_scroll_reports_what_was_sent(self):
+        c = self.make()
+        self.assertEqual(c.scroll(0.5, 0.5, dy=3, instant=True),
+                         {"dy": 3.0, "dx": 0.0, "hires": True, "path": "xtest-buttons"})
+        r = self.make(session="wayland").scroll(0.5, 0.5, dx=-0.5, instant=True)
+        self.assertEqual((r["dx"], r["path"]), (-0.5, "uinput"))
 
 
 class TestPositionProvider(unittest.TestCase):

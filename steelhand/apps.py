@@ -14,8 +14,9 @@ list_windows() / focus_window():
   X11      EWMH over ctypes Xlib (_NET_CLIENT_LIST ...), or an XQueryTree walk when no
            EWMH window manager runs; includes x/y/width/height.
   Wayland  raw wire protocol: ext_foreign_toplevel_list_v1 (+ zcosmic_toplevel_info_v1 on COSMIC
-           for state) or zwlr_foreign_toplevel_manager_v1 (wlroots).  GNOME Wayland has no
-           such protocol -> AppError("not supported ...").
+           for state) or zwlr_foreign_toplevel_manager_v1 (wlroots).  Without either (KDE Plasma 6,
+           GNOME): steelhand.deskbridge -- KWin scripting over D-Bus, or the optional Steel Hand
+           GNOME Shell extension; GNOME without it -> AppError("not supported ...").
   Every window carries an "id" that focus_window(id=...) accepts (see _WIN_ID_DOC).
 """
 from __future__ import annotations
@@ -469,6 +470,9 @@ _WIN_ID_DOC = """Window ids, per backend:
                      "w" + 8 hex : hash of the protocol's toplevel identifier, which the
                      compositor keeps for the toplevel's lifetime and never reuses, so the id is
                      the same in every listing and across Steel Hand restarts.
+  KWin scripting / GNOME extension (steelhand.deskbridge)
+                     "w" + 8 hex : hash of KWin's window UUID / Mutter's window id (both kept for
+                     the window's lifetime, never reused while the session runs).
   wlroots (zwlr_foreign_toplevel, no identifier in the protocol; handles are per connection)
                      "i<n>-" + 4 hex : n is a creation counter of this server process, given to a
                      toplevel when the server's (kept-open) toplevel connection first sees it, plus a
@@ -530,6 +534,72 @@ def _entries() -> list[tuple]:
 
 
 # ------------------------------------------------------------------ Wayland
+class _NoToplevelProtocol(AppError):
+    """The compositor offers no toplevel protocol (GNOME, KDE Plasma 6): the D-Bus bridges are tried."""
+
+
+def _no_protocol_msg() -> str:
+    from . import deskbridge
+    d = env.desktop()
+    if d == "gnome":
+        why = deskbridge.why_unavailable("gnome")
+        return ("not supported on GNOME Wayland: Mutter exposes no toplevel-window protocol (neither "
+                "ext-foreign-toplevel-list nor wlr-foreign-toplevel) and the optional Steel Hand GNOME "
+                "extension is not active%s (install it with ./install.sh --gnome-extension, then log out and in)"
+                % ((": " + why[:200]) if why else ""))
+    why = deskbridge.why_unavailable("kwin") if d == "kde" else ""
+    return ("not supported: this Wayland compositor (%s) exposes neither ext_foreign_toplevel_list_v1 nor "
+            "zwlr_foreign_toplevel_manager_v1%s" % (env.compositor() or "unknown",
+                                                    (" and KWin scripting is unavailable: " + why[:200]) if why else ""))
+
+
+def _bridge():
+    from . import deskbridge
+    return deskbridge.get()
+
+
+def _bridge_id(br, raw: str) -> str:
+    return "w" + _hash("%s:%s" % (br.kind, raw), 8)
+
+
+def _bridge_entries(br) -> list[tuple]:
+    from . import deskbridge
+    try:
+        wins = br.windows()
+    except deskbridge.BridgeError as e:
+        raise AppError("list_windows failed (%s): %s" % (br.method, e))
+    out = []
+    for w in wins:
+        d = _public(w["title"], w["app_id"], {k: w.get(k) for k in _STATE_KEYS})
+        for k in _STATE_KEYS:                # the bridge may not know a state: None, never a guess
+            if w.get(k) is None:
+                d[k] = None
+        d["id"] = _bridge_id(br, w["raw"])
+        out.append((w["raw"], d))
+    return out
+
+
+def _bridge_focus(br, query: str | None, wid: str | None) -> dict:
+    from . import deskbridge
+    raw, d = _select(_bridge_entries(br), query, wid)
+    try:
+        if not br.activate(raw):
+            raise AppError("asked the compositor to focus %r, but the window closed before it could be "
+                           "focused" % d["title"])
+    except deskbridge.BridgeError as e:
+        raise AppError("focus_window failed (%s): %s" % (br.method, e))
+    deadline = time.monotonic() + 2.5
+    while True:
+        for raw2, d2 in _bridge_entries(br):
+            if raw2 == raw and d2["focused"]:
+                return {"focused": True, "title": d2["title"], "app_id": d2["app_id"], "id": d2["id"],
+                        "method": br.method}
+        if time.monotonic() > deadline:
+            raise AppError("asked the compositor to focus %r but it did not report the window as focused"
+                           % d["title"])
+        time.sleep(0.05)
+
+
 class _WlWindows:
     """One snapshot of the compositor's toplevel list."""
 
@@ -596,12 +666,7 @@ class _WlWindows:
             self.w.read(left)
 
     def _unsupported(self):
-        d = env.desktop()
-        if d == "gnome":
-            raise AppError("not supported on GNOME Wayland: Mutter exposes no toplevel-window protocol "
-                           "(neither ext-foreign-toplevel-list nor wlr-foreign-toplevel)")
-        raise AppError("not supported: this Wayland compositor (%s) exposes neither "
-                       "ext_foreign_toplevel_list_v1 nor zwlr_foreign_toplevel_manager_v1" % (env.compositor() or "unknown"))
+        raise _NoToplevelProtocol(_no_protocol_msg())
 
     def _new(self, h):
         self.tl[h] = {"title": "", "app_id": "", "closed": False, "states": None, "identifier": "",
@@ -752,7 +817,13 @@ def _wl_snapshot() -> tuple:
 
 def _wl_entries() -> list[tuple]:
     with _WLR_LOCK:
-        ww, kept = _wl_snapshot()
+        try:
+            ww, kept = _wl_snapshot()
+        except _NoToplevelProtocol:
+            br = _bridge()
+            if br is None:
+                raise AppError(_no_protocol_msg())
+            return _bridge_entries(br)
         try:
             return ww.entries()
         finally:
@@ -923,8 +994,9 @@ def focus_window(query: str | None = None, *, id: str | None = None) -> dict:  #
     raises AppError and nothing is focused.  Returns {"focused": True, "title", "app_id", "id",
     "method"} only after the window manager / compositor has *reported* the window as focused;
     otherwise AppError.  Supported: X11 (EWMH _NET_ACTIVE_WINDOW, or XSetInputFocus without a WM),
-    COSMIC, and wlroots compositors with zwlr_foreign_toplevel_manager_v1 (sway, labwc and Wayfire
-    verified; Hyprland and others untested).
+    COSMIC, wlroots compositors with zwlr_foreign_toplevel_manager_v1 (sway, labwc and Wayfire
+    verified; Hyprland and others untested), KDE Plasma through KWin scripting, and GNOME with the
+    optional Steel Hand extension (steelhand.deskbridge; a minimised window is un-minimised).
     """
     if id is not None:
         if query is not None:
@@ -979,7 +1051,13 @@ def _x11_focus(query: str | None, wid: str | None = None) -> dict:
 
 def _wl_focus(query: str | None, wid: str | None = None) -> dict:
     with _WLR_LOCK:
-        ww, kept = _wl_snapshot()
+        try:
+            ww, kept = _wl_snapshot()
+        except _NoToplevelProtocol:
+            br = _bridge()
+            if br is None:
+                raise AppError(_no_protocol_msg())
+            return _bridge_focus(br, query, wid)
         try:
             ents = ww.entries()
             h, d = _select(ents, query, wid)

@@ -939,9 +939,29 @@ def _a_scroll(a):
     _guard((nx, ny), W, H, "scroll position")
     dx = {"left": -amt, "right": amt}.get(d, 0)
     dy = {"up": -amt, "down": amt}.get(d, 0)
-    _ptr_inp().scroll(nx, ny, dx=dx, dy=dy, at_cursor=sp is None)
-    return Res(f"Scrolled {d} by {_fmt(amt)} notches{note}.", mutating=True,
-               fx=[{"t": "ripple", "x": nx, "y": ny}])
+    sent = _ptr_inp().scroll(nx, ny, dx=dx, dy=dy, at_cursor=sp is None)
+    return Res(_scroll_text(d, amt, note, sent), mutating=True, fx=[{"t": "ripple", "x": nx, "y": ny}])
+
+
+def _scroll_text(d, amt, note, sent):
+    """What really went out (fractions are not always what an app sees)."""
+    got = None
+    if isinstance(sent, dict):
+        got = abs(sent.get("dy") or 0) if d in ("up", "down") else abs(sent.get("dx") or 0)
+    if got is None or not _is_num(got):
+        return f"Scrolled {d} by {_fmt(amt)} notches{note}."
+    if sent.get("hires") is False:
+        if abs(got - amt) > 1e-9:
+            return (f"Scrolled {d} by {_fmt(got)} whole notch{'es' if got != 1 else ''}{note} (asked "
+                    f"{_fmt(amt)}: this input path, X11 XTEST, sends whole wheel notches only).")
+        return f"Scrolled {d} by {_fmt(got)} notches{note}."
+    if abs(got - round(got)) < 1e-9:
+        return f"Scrolled {d} by {_fmt(got)} notches{note}."
+    return (f"Scrolled {d} by {_fmt(got)} notches{note}, sent as {round(got * 120)}/120 high-resolution wheel "
+            "steps. Apps that read high-resolution scrolling (GTK4, Qt 6, Firefox, GTK3 under X11) get the "
+            "fraction; apps that only take whole notches (e.g. GTK3 on Wayland) get whole notches from the "
+            "compositor's running total instead: 0.5 can arrive as 1 or as nothing (GNOME rounds the total at "
+            "half a notch, sway passes a notch once a whole one has built up).")
 
 
 def _a_type(a):
@@ -2365,6 +2385,13 @@ def selftest():
         print(f"[ok]   list_windows supported ({len(wins)} windows)")
     except Exception as e:
         print(f"[warn] list_windows: {type(e).__name__}: {e}")
+    try:
+        from . import deskbridge
+        dl = None if _fake() else deskbridge.doctor_line()
+        if dl is not None:
+            print(f"[{dl[0]}]{' ' * max(1, 5 - len(dl[0]))}desktop bridge: {dl[1]}")
+    except Exception as e:
+        print(f"[warn] desktop bridge: {type(e).__name__}: {e}")
     try:
         c = _mod("clipboard").get_text()
         print(f"[ok]   clipboard readable ({'empty/non-text' if c is None else str(len(c)) + ' chars'})")

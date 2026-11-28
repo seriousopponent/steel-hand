@@ -446,6 +446,9 @@ class CursorLocator:
             x1 = max(r[0] + r[2] for r in rects)
             y1 = max(r[1] + r[3] for r in rects)
             u = (x0, y0, x1 - x0, y1 - y0)
+        # The session of the output the pointer is on gets `enter`; some compositors (sway 1.12) also send
+        # every OTHER output's session a stale in-range `position` (where the pointer last was on it),
+        # so `enter` decides, and a position inside the output only breaks ties.
         best = None
         for o, _src, _cs, st in sess:
             if "pos" not in st:
@@ -453,11 +456,12 @@ class CursorLocator:
             bw, bh = o.buffer_size()
             px, py = st["pos"]
             inside = 0 <= px < bw and 0 <= py < bh
-            if best is None or (inside and not best[0]):
-                best = (inside, o, px, py, bw, bh)
+            rank = (bool(st.get("in")), inside)
+            if best is None or rank > best[0]:
+                best = (rank, o, px, py, bw, bh)
         if best is None or u is None or u[2] <= 0 or u[3] <= 0:
             return None
-        _inside, o, px, py, bw, bh = best
+        (_entered, _inside), o, px, py, bw, bh = best
         ox, oy, lw, lh = o.rect()
         gx = ox + min(max(px, 0), bw - 1) * lw / float(bw)
         gy = oy + min(max(py, 0), bh - 1) * lh / float(bh)
@@ -469,3 +473,169 @@ class CursorLocator:
             self.w.close()
         except OSError:
             pass
+
+
+# ---------------------------------------------------------------------------------------------
+# Full-desktop screenshot without any helper program: ext-image-copy-capture-v1 frames of every
+# output (ext-output-image-capture-source-v1) into wl_shm buffers.  Offered to normal clients by
+# Mir/Miriway (Fedora's LXQt Wayland session), sway >= 1.12, niri, cosmic-comp ...  (KWin and
+# Mutter do not offer it to normal clients; they keep using the portal / their own tools.)
+
+SHM_XRGB = {0: "bgra", 1: "bgra",                 # wl_shm argb8888 / xrgb8888: B,G,R,A bytes
+            0x34324241: "rgba", 0x34324258: "rgba"}   # abgr8888 'AB24' / xbgr8888 'XB24': R,G,B,A
+
+
+class _CapOut(_LocOut):
+    pass
+
+
+def _memfd(size: int) -> int:
+    fd = os.memfd_create("steelhand-shot", getattr(os, "MFD_CLOEXEC", 1))
+    os.ftruncate(fd, size)
+    return fd
+
+
+def capture_outputs(timeout: float = 3.0) -> list[dict]:
+    """-> [{"name", "rect": global logical (x, y, w, h), "size": (bw, bh), "order": "bgra"|"rgba",
+    "stride", "data": bytes}] for every output, or Unavailable.  Only untransformed frames are
+    accepted (a rotated output raises Unavailable, so the caller falls back to another backend)."""
+    import mmap
+    w = Wl(timeout=timeout)
+    deadline = time.monotonic() + timeout
+    fds: list[int] = []
+    try:
+        g = w.globals
+        missing = [i for i in (ICM, OSM, "wl_shm") if i not in g]
+        if missing:
+            raise Unavailable("compositor lacks %s" % ", ".join(missing))
+        icm = w.bind(ICM, 1)
+        osm = w.bind(OSM, 1)
+        shm = w.bind("wl_shm", 1)
+        xdgm = w.bind("zxdg_output_manager_v1", 3) if "zxdg_output_manager_v1" in g else 0
+        outs: dict[int, _CapOut] = {}
+        h: dict = {}
+        for name, iface, ver in list(w.global_list):
+            if iface != "wl_output":
+                continue
+            oid = w.bind_name(name, "wl_output", min(4, ver))
+            o = _CapOut(name, oid)
+            outs[oid] = o
+            h[oid] = lambda op, b, o=o: CursorLocator._on_output(o, op, b)
+            if xdgm:
+                o.xdg = w.new_id()
+                w.send(xdgm, 1, struct.pack("<II", o.xdg, oid))
+                h[o.xdg] = lambda op, b, o=o: CursorLocator._on_xdg(o, op, b)
+
+        def disp(oid, op, body):
+            fn = h.get(oid)
+            if fn:
+                fn(op, body)
+        w.roundtrip(disp, timeout=max(0.1, deadline - time.monotonic()))
+        w.roundtrip(disp, timeout=max(0.1, deadline - time.monotonic()))
+        outs_ok = [o for o in outs.values() if o.done and o.rect()]
+        if not outs_ok:
+            raise Unavailable("no wl_output with a known geometry")
+        # one capture session per output: it announces buffer size + shm formats, then done
+        sess = []
+        for o in outs_ok:
+            src, cs = w.new_id(), w.new_id()
+            w.send(osm, 0, struct.pack("<II", src, o.id))
+            w.send(icm, 0, struct.pack("<III", cs, src, 0))
+            st: dict = {"fmts": []}
+
+            def on_cs(op, body, st=st):
+                if op == 0:
+                    st["size"] = struct.unpack_from("<II", body)
+                elif op == 1:
+                    st["fmts"].append(struct.unpack_from("<I", body)[0])
+                elif op == 4:
+                    st["done"] = True
+                elif op == 5:
+                    st["stopped"] = True
+            h[cs] = on_cs
+            sess.append((o, src, cs, st))
+
+        def pump(cond):
+            while not cond():
+                for oid, op, body in w.events():
+                    disp(oid, op, body)
+                if cond():
+                    return
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise Unavailable("the compositor did not answer the capture in time")
+                w.read(left)
+        pump(lambda: all(st.get("done") or st.get("stopped") for _o, _s, _c, st in sess))
+        frames = []
+        for o, src, cs, st in sess:
+            if st.get("stopped") or "size" not in st:
+                raise Unavailable("capture session of output %s stopped" % (o.name or o.gname))
+            fmt = next((f for f in (1, 0, 0x34324258, 0x34324241) if f in st["fmts"]), None)
+            if fmt is None:
+                raise Unavailable("no supported shm format offered (%s)" % st["fmts"])
+            bw, bh = st["size"]
+            stride = bw * 4
+            size = stride * bh
+            fd = _memfd(size)
+            fds.append(fd)
+            pool, buf, fr = w.new_id(), w.new_id(), w.new_id()
+            w.send(shm, 0, struct.pack("<Ii", pool, size), fds=[fd])
+            w.send(pool, 0, struct.pack("<IiiiiI", buf, 0, bw, bh, stride, fmt))
+            w.send(pool, 1)                                   # wl_shm_pool.destroy (buffer keeps it)
+            w.send(cs, 0, struct.pack("<I", fr))              # session.create_frame
+            fst: dict = {}
+
+            def on_fr(op, body, fst=fst):
+                if op == 0:
+                    fst["transform"] = struct.unpack_from("<I", body)[0]
+                elif op == 3:
+                    fst["ready"] = True
+                elif op == 4:
+                    fst["failed"] = struct.unpack_from("<I", body)[0]
+            h[fr] = on_fr
+            w.send(fr, 1, struct.pack("<I", buf))             # attach_buffer
+            w.send(fr, 2, struct.pack("<iiii", 0, 0, bw, bh))  # damage_buffer (whole buffer)
+            w.send(fr, 3)                                     # capture
+            frames.append((o, src, cs, fr, buf, fd, bw, bh, stride, fmt, fst))
+        pump(lambda: all(f[-1].get("ready") or "failed" in f[-1] for f in frames))
+        out = []
+        for o, src, cs, fr, buf, fd, bw, bh, stride, fmt, fst in frames:
+            if "failed" in fst:
+                raise Unavailable("the compositor failed to capture output %s (reason %d)"
+                                  % (o.name or o.gname, fst["failed"]))
+            if fst.get("transform", 0) != 0:
+                raise Unavailable("output %s is transformed (%d): not supported here"
+                                  % (o.name or o.gname, fst["transform"]))
+            with mmap.mmap(fd, stride * bh, mmap.MAP_SHARED, mmap.PROT_READ) as m:
+                data = bytes(m)
+            out.append({"name": o.name, "rect": o.rect(), "size": (bw, bh), "order": SHM_XRGB[fmt],
+                        "stride": stride, "data": data})
+        for o, src, cs, fr, buf, *_r in frames:
+            for oid, op in ((fr, 0), (cs, 1), (src, 0), (buf, 0)):
+                try:
+                    w.send(oid, op)
+                except OSError:
+                    pass
+        return out
+    except (OSError, EOFError, struct.error) as e:
+        raise Unavailable("capture failed: %s" % e)
+    finally:
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        w.close()
+
+
+def to_rgb(data: bytes, order: str, stride: int, width: int, height: int) -> bytes:
+    """BGRA/RGBA rows (with stride) -> packed RGB."""
+    if stride != width * 4:
+        data = b"".join(data[r * stride:r * stride + width * 4] for r in range(height))
+    n = width * height
+    rgb = bytearray(n * 3)
+    if order == "bgra":
+        rgb[0::3], rgb[1::3], rgb[2::3] = data[2::4], data[1::4], data[0::4]
+    else:
+        rgb[0::3], rgb[1::3], rgb[2::3] = data[0::4], data[1::4], data[2::4]
+    return bytes(rgb)

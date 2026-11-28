@@ -1317,7 +1317,40 @@ def monitors() -> list[dict]:
             except Exception:  # noqa: BLE001
                 r = []
             if r:
-                return r
+                return merge_mirrored(r)
         return []
     except Exception:  # noqa: BLE001
         return []
+
+
+def _inside(a: dict, b: dict, tol: float) -> bool:
+    """Pixel rectangle of monitor a lies within b's (a clone showing part of b's area)."""
+    return (float(a["x"]) >= float(b["x"]) - tol and float(a["y"]) >= float(b["y"]) - tol
+            and float(a["x"]) + float(a["width"]) <= float(b["x"]) + float(b["width"]) + tol
+            and float(a["y"]) + float(a["height"]) <= float(b["y"]) + float(b["height"]) + tol)
+
+
+def merge_mirrored(mons: list[dict], tol: float = 1.0) -> list[dict]:
+    """Mirrored / cloned outputs (the same part of the layout shown on several monitors: Xorg clones a
+    new head at 0,0 by default, GNOME/KDE "mirror"/"duplicate", Mir puts new outputs at 0,0) are ONE
+    target area: a point in the screenshot is the same desktop position on all of them.  A monitor
+    whose pixel rectangle lies within another's (within `tol`; equal rectangles included) is folded
+    into the larger one, which keeps its name -- the primary's when both are the same size -- and
+    lists the others in "mirrors"; scale becomes the largest, primary is kept if any was primary."""
+    items = [dict(m) for m in mons or ()]
+    # largest first, so a clone always meets its container; the primary first among equals
+    order = sorted(range(len(items)), key=lambda i: (-float(items[i]["width"]) * float(items[i]["height"]),
+                                                     not items[i].get("primary"), i))
+    out: list[dict] = []
+    for i in order:
+        m = items[i]
+        hit = next((o for o in out if _inside(m, o, tol)), None)
+        if hit is None:
+            m["_i"] = i
+            out.append(m)
+            continue
+        hit["mirrors"] = list(hit.get("mirrors") or []) + [m["name"]]
+        hit["scale"] = max(float(hit.get("scale") or 1.0), float(m.get("scale") or 1.0))
+        hit["primary"] = bool(hit.get("primary") or m.get("primary"))
+    out.sort(key=lambda o: o.pop("_i"))          # keep the source's order
+    return out

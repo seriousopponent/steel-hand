@@ -130,20 +130,24 @@ have not been run on a real desktop of that kind.
 |---|---|---|---|---|
 | COSMIC (Wayland), Pop!_OS 24.04 | uinput | portal, cosmic-screenshot, grim | list and focus | verified (live) |
 | X11, tested in a nested Xwayland server | XTEST | native Xlib | list (EWMH / XQueryTree) | verified in the nested X server: native screenshot, window list, clipboard, XTEST input |
-| GNOME (Wayland) | uinput | portal, gnome-screenshot, gnome-shell | not available: no window list, no focus | verified in a full Fedora 45 session (GNOME Shell / Mutter 51, headless VM): portal screenshot after GNOME's one-time "Allow apps to take screenshots" dialog (until it is answered the first call times out after 30 s), pointer within 0.5 screenshot px, clicks, scroll, drag, typing with tr and us+de (active layout from GNOME input sources), clipboard, notification with a working Stop action, kill switch; also on gnome-shell 46 running nested inside COSMIC |
-| KDE Plasma (Wayland) | uinput | portal, spectacle, grim | not available on KWin 6.8 (it offers neither window-list protocol to normal apps); list may work where `ext_foreign_toplevel_list_v1` is advertised (unverified) | verified in a full Fedora 45 session (Plasma / KWin 6.8.1, VM): portal and spectacle screenshots, pointer within 0.5 px, tr+us typing (active layout from KDE D-Bus), clipboard via data-control, overlay with Stop (a human click halted typing in 17 ms), PyQt6 test window; also on KWin 5.27 running nested |
-| wlroots: sway, Hyprland, river, labwc, Wayfire, niri | uinput | grim, portal | list (`ext_foreign_toplevel_list_v1` or wlr foreign-toplevel); focus via wlr foreign-toplevel `activate` (un-minimises first) | everything (screenshot, input at scale 1 and 1.5, typing with us/tr/de keymaps, clipboard, window list and focus, overlay and Stop button) verified on real sway, labwc and Wayfire 0.8 running nested (Ubuntu noble packages), including two-output layouts (side by side, stacked, scales 1 and 1.5, rotated, negative and offset origin); Hyprland, river and niri mock-tested only |
-| X11 on real desktops (GNOME, KDE, Xfce, Cinnamon, MATE, LXQt, i3, ...) | uinput, or XTEST fallback | native Xlib, import, scrot, maim, xfce4-screenshooter, portal | list and focus (EWMH) | verified on Fedora 45 Xfce 4.20 / Xorg 21.1 with LightDM (VM): native screenshot, uinput and XTEST pointer and typing (tr+us), window list and focus by id, clipboard up to 1.6 MB, overlay with Stop, start from a stripped environment; other X11 desktops and window managers have not been run |
+| GNOME (Wayland) | uinput | portal, gnome-screenshot, gnome-shell | list and focus with the optional GNOME Shell extension (`./install.sh --gnome-extension`); not available without it | verified in a full Fedora 45 session (GNOME Shell / Mutter 51, headless VM): portal screenshot after GNOME's one-time "Allow apps to take screenshots" dialog (until it is answered the first call times out after 30 s), pointer within 0.5 screenshot px, clicks, scroll, drag, typing with tr and us+de (active layout from GNOME input sources), clipboard, notification with a working Stop action, kill switch; with the extension: window list, focus (also un-minimises) and the real cursor position on 1 and 3 monitors; also on gnome-shell 46 running nested inside COSMIC |
+| KDE Plasma (Wayland) | uinput | portal, spectacle, grim | list and focus through KWin scripting (nothing is installed; each script is unloaded after use) | verified in a full Fedora 45 session (Plasma / KWin 6.8.1, VM): portal and spectacle screenshots, pointer within 0.5 px, tr+us typing (active layout from KDE D-Bus), clipboard via data-control, overlay with Stop (a human click halted typing in 17 ms), PyQt6 test window, window list, focus by query and by id (also un-minimises), real cursor position within 0.7 px on 1 and 3 monitors; the Plasma 5.27 variant of the scripting path is written from the sources and not run; also on KWin 5.27 running nested |
+| wlroots: sway, Hyprland, river, labwc, Wayfire, niri | uinput | grim, portal | list (`ext_foreign_toplevel_list_v1` or wlr foreign-toplevel); focus via wlr foreign-toplevel `activate` (un-minimises first) | everything (screenshot, input at scale 1 and 1.5, typing with us/tr/de keymaps, clipboard, window list and focus, overlay and Stop button) verified on real sway, labwc and Wayfire 0.8 running nested (Ubuntu noble packages), including two-output layouts (side by side, stacked, scales 1 and 1.5, rotated, negative and offset origin); also verified in full sessions in VMs: Sway 1.12 (Fedora spin, three monitors) and labwc 0.20; LXQt on Miriway (screenshots through the built-in `ext-image-copy-capture` path, no grim needed); river 0.5 only partly (doctor, screenshot, 10 of 15 window tests before the session died); niri showed no outputs in the VM; Hyprland is mock-tested only |
+| X11 on real desktops (GNOME, KDE, Xfce, Cinnamon, MATE, LXQt, i3, ...) | uinput, or XTEST fallback | native Xlib, import, scrot, maim, xfce4-screenshooter, portal | list and focus (EWMH) | verified on Fedora 45 Xfce 4.20 / Xorg 21.1 with LightDM (VM): native screenshot, uinput and XTEST pointer and typing (tr+us), window list and focus by id, clipboard up to 1.6 MB, overlay with Stop, start from a stripped environment; the same on MATE and Cinnamon (Fedora 45 spins, Turkish layout, three monitors, Stop); other X11 desktops and window managers have not been run |
 
-GNOME on Wayland specifics: there is no window list and no `focus_window` (Mutter exposes no
-protocol), the indicator is a notification instead of an overlay, and the real cursor position is
-not available, so a pointer glide starts from the last position the AI moved to (if you moved the
-mouse meanwhile, the first step jumps back to that point).
+GNOME on Wayland specifics: the indicator is a notification instead of an overlay. Mutter gives
+normal apps no window list, no focus call and no cursor position (`org.gnome.Shell.Introspect` and
+`FocusApp` answer AccessDenied, `Eval` is disabled). An optional GNOME Shell extension shipped in
+`extensions/gnome/` adds exactly these three things: `./install.sh --gnome-extension`, then log out
+and back in. It is never installed on its own, exports four D-Bus methods (version, window list,
+activate by id, pointer position) and nothing else, and is off on the lock screen. Declared for
+GNOME 46 to 51, run on 51 only. Without it a pointer glide starts from the last position the AI moved
+to (if you moved the mouse meanwhile, the first step jumps back to that point).
 
 Reading the real cursor position: X11 uses `XQueryPointer`; on Wayland an
 `ext-image-copy-capture-v1` cursor session is used (COSMIC, recent wlroots, niri) where the
-compositor offers it; KWin 6.8 and Mutter do not, so on KDE and GNOME a glide starts from the last
-position the AI moved to. `STEELHAND_POINTER_QUERY=0` disables the query.
+compositor offers it; on KDE it is read through KWin scripting and on GNOME through the optional
+extension. `STEELHAND_POINTER_QUERY=0` disables the query.
 
 Flatpak and Snap sandboxes are detected but not specially supported. Please report what works and
 what does not.
@@ -383,8 +387,8 @@ every monitor, cross-monitor drag. Layout changes while the server runs were tes
 monitor disabled, stacked, diagonal, 1.5x scale; on X11 a real connector unplug and replug): the
 next pointer action notices the change, coordinates from a screenshot taken before it are refused
 until a new screenshot is taken, a new layout is calibrated automatically and a known one reuses its
-stored calibration. Mirrored monitors cannot be calibrated, so pointer actions are refused until
-they are arranged side by side. On GNOME and KDE a virtual connector plug, unplug and replug was detected the same way. Three or
+stored calibration. Mirrored or cloned monitors count as one
+screen area (run on KDE, GNOME and Xorg, also a mirrored pair next to a third monitor). On GNOME and KDE a virtual connector plug, unplug and replug was detected the same way. Three or
 more monitors on real hardware have not been run. The calibration windows must not
 be covered by another fullscreen window.
 
@@ -459,25 +463,26 @@ input and prints `RESULT: OK` or `PROBLEMS FOUND`:
   three monitors on GNOME, KDE Plasma and Xfce/Xorg in virtual machines (see Multi-monitor
   calibration); other real multi-monitor hardware is untested. When an application
   hides the pointer on COSMIC, the landing check cannot read the cursor and pointer actions on a
-  multi-monitor layout are refused. Hyprland, river and niri are mock-tested only. Qt was
+  multi-monitor layout are refused. Hyprland is mock-tested only; river and niri could not be fully run (see the table). Qt was
   exercised with a PyQt6 test window only (native Wayland on COSMIC and xcb in a nested X server,
   `tests/test_qt_live.py`); no large Qt/KDE application was tested.
 - Verified on a live COSMIC / Pop!_OS session; on real sway, labwc, KWin 5.27, gnome-shell 46,
   Mutter and Weston running nested inside it (`tests/test_nested_live.py`,
   `tests/test_nested_input_live.py`); and, for X11, in a nested Xwayland server (see the table).
   Full desktop sessions were run in headless virtual machines from the Fedora 45 live images: GNOME 51,
-  Plasma 6.8.1 and Xfce 4.20 on Xorg (see the table). Not run: real GNOME, KDE or X11 hardware,
-  scale factors above 1.5 there, Plasma on X11, GNOME on Xorg, Cinnamon, MATE and other X11 desktops. The whole nested real-input suite (sway, labwc, Wayfire, KWin, gnome-shell, Mutter,
+  Plasma 6.8.1, Xfce 4.20, MATE and Cinnamon on Xorg, Sway 1.12, labwc 0.20 and LXQt on Miriway (see
+  the table). Not run: real GNOME, KDE or X11 hardware, scale factors above 1.5 there, Plasma on X11,
+  GNOME on Xorg, Plasma 5.27 as a full session, and other X11 window managers. The whole nested real-input suite (sway, labwc, Wayfire, KWin, gnome-shell, Mutter,
   Weston; 374 tests, 25 more skipped where a nested session has no screenshot backend) last passed
   on the current code with the host desktop idle; it cannot run while the host is in use.
 - Clients: used end to end from Claude Code and from inside Claude Desktop (screenshot, window
   list and focus, click, typing, clipboard, `expect_window`, focus warning, a pointer move across
   two monitors). From the ChatGPT desktop app (Codex) only one call was exercised: it started the server and
   took a screenshot of both monitors; input actions have not been driven from that client.
-- GNOME on Wayland: no window list, no `focus_window`, notification instead of overlay, no real
-  cursor position. KDE Plasma 6.8 on Wayland: no window list, no `focus_window`, no real cursor
-  position. `focus_window` is implemented for X11 window managers, COSMIC and wlroots compositors that
-  offer wlr foreign-toplevel; KDE Plasma and Weston on Wayland have no focus protocol for it.
+- GNOME on Wayland: notification instead of overlay; window list, `focus_window` and the real cursor
+  position only with the optional extension. `focus_window` is implemented for X11 window managers,
+  COSMIC, KDE Plasma (KWin scripting), GNOME with the extension and wlroots compositors that offer
+  wlr foreign-toplevel; Weston has no focus protocol for it.
 - If several keyboard layouts are configured and the active one cannot be detected, only characters
   that are identical in all of them are typed directly; the rest need the clipboard.
 - The clipboard-paste fallback for characters the layout cannot type does not work in `xterm`,
@@ -487,9 +492,11 @@ input and prints `RESULT: OK` or `PROBLEMS FOUND`:
 - The clipboard tools handle text only. If no backend works on your session they report the
   clipboard as unavailable.
 - The XTEST backend scrolls in whole notches only and reaches X11 sessions only.
-- On X11 with uinput, whole wheel notches are sent through XTEST (GTK3 drops the first smooth-scroll
-  event of a device); a fraction of a notch can still arrive as nothing in GTK3 apps there. On GNOME
-  Wayland half a notch arrives as a whole one.
+- Scrolling: GTK3 on X11 drops the first wheel event after the pointer enters a window, so on X11
+  with uinput whole notches go through XTEST and every other scroll starts with a 1/120-notch
+  lead-in. Fractions of a notch then reach GTK3 on X11 exactly; GTK4 and Qt get the amount plus that
+  1/120. GTK3 on native Wayland only receives whole notches (the compositor rounds its running
+  total). The result text says what was really sent.
 - Flatpak and Snap sandboxes are detected but not specially supported.
 - Screenshots cover the whole desktop; there is no per-window capture. Screenshot and zoom still
   work while the kill switch is engaged.

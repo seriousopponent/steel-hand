@@ -252,6 +252,10 @@ class FakeWayland(unittest.TestCase):
         p = _wl_env(fc.path, desktop)
         p.start()
         self.addCleanup(p.stop)
+        from steelhand import deskbridge     # never ask a real KWin / gnome-shell on the session bus
+        b = mock.patch.object(deskbridge, "get", return_value=None)
+        b.start()
+        self.addCleanup(b.stop)
         return fc
 
     def states(self, ws):
@@ -336,6 +340,10 @@ class FakeWayland(unittest.TestCase):
         p = _wl_env(fc.path, desktop)
         p.start()
         self.addCleanup(p.stop)
+        from steelhand import deskbridge     # never ask a real KWin / gnome-shell on the session bus
+        b = mock.patch.object(deskbridge, "get", return_value=None)
+        b.start()
+        self.addCleanup(b.stop)
         return fc
 
     def test_ext_identifier_ids_are_short_distinct_and_stable(self):

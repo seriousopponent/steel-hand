@@ -390,3 +390,64 @@ class FakeIndicatorBackend:
 
     def close(self):
         pass
+
+
+# --------------------------------------------------------------------------- fake xdg portal (tests only)
+_portal_n = [0]
+
+
+def fake_portal_capture(timeout, call_timeout):
+    """Test-only stand-in for screen._portal_capture_inproc, chosen by screen._portal_impl() when
+    STEELHAND_FAKE_PORTAL is set (tests/test_portal_broker.py).  It never touches D-Bus.
+    Files go to STEELHAND_FAKE_PORTAL_DIR (playing ~/Pictures); calls are logged via STEELHAND_FAKE_LOG.
+      ok     write a PNG, return its path
+      deny   raise the portal's denied/cancelled ScreenError
+      late   raise the portal's timeout ScreenError and leave a pending "late reply" (registered in
+             screen._late_threads): once <dir>/approve exists it writes Screenshot-late-*.png and
+             hands it to screen._delete_portal_file, like the real reaper; gives up after
+             screen._LATE_REPLY_WAIT_S
+      crash  inside the broker: exit at once (in-process: like ok)
+      hang   inside the broker: sleep STEELHAND_FAKE_PORTAL_HANG_S, then like ok"""
+    import threading
+    import time
+    import urllib.parse
+    from . import screen
+    mode = os.environ.get("STEELHAND_FAKE_PORTAL", "ok")
+    d = os.environ["STEELHAND_FAKE_PORTAL_DIR"]
+    helper = screen._IN_HELPER
+    _portal_n[0] += 1
+    n = _portal_n[0]
+    _rec("portal_capture", mode, timeout, call_timeout, pid=os.getpid(), helper=helper)
+    if mode == "crash" and helper:
+        os._exit(70)
+    if mode == "hang" and helper:
+        time.sleep(float(os.environ.get("STEELHAND_FAKE_PORTAL_HANG_S", "5")))
+    if mode == "deny":
+        raise screen.ScreenError("portal Screenshot denied/cancelled (response=1); if a permission dialog "
+                                 "appeared, approve the screenshot permission dialog and retry")
+    if mode == "late":
+        wait_s = screen._LATE_REPLY_WAIT_S
+
+        def late():
+            end = time.monotonic() + wait_s
+            while time.monotonic() < end:
+                if os.path.exists(os.path.join(d, "approve")):
+                    p = os.path.join(d, "Screenshot-late-%d-%d.png" % (os.getpid(), n))
+                    with open(p, "wb") as f:
+                        f.write(_png(4, 3))
+                    _rec("portal_late_written", p, pid=os.getpid())
+                    screen._delete_portal_file(0, {"uri": "file://" + urllib.parse.quote(p)})
+                    _rec("portal_late_reaped", p, gone=not os.path.exists(p))
+                    return
+                time.sleep(0.05)
+            _rec("portal_late_gave_up", pid=os.getpid())
+
+        t = threading.Thread(target=late, name="fake-portal-late-reply", daemon=True)
+        t.start()
+        screen._late_threads.append(t)
+        raise screen.ScreenError("portal Screenshot timed out after %.0fs (if a permission dialog is showing, "
+                                 "approve the screenshot permission dialog, then retry)" % timeout)
+    p = os.path.join(d, "Screenshot-%d-%d.png" % (os.getpid(), n))
+    with open(p, "wb") as f:
+        f.write(_png(4, 3))
+    return p

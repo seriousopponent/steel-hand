@@ -1,0 +1,7 @@
+{
+  "uuid": "steel-hand@steelhand.local",
+  "name": "Steel Hand bridge",
+  "description": "Optional helper for the Steel Hand computer-use server: tells it the open windows, focuses a window it names by id, and reports the pointer position, over the session D-Bus (local.steelhand.Bridge1 on org.gnome.Shell). Nothing else: no eval, no input, no screenshots.",
+  "shell-version": ["46", "47", "48", "49", "50", "51"],
+  "version": 1
+}
