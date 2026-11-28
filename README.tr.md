@@ -129,10 +129,10 @@ bulunduğu, ancak o tür gerçek bir masaüstünde henüz çalıştırılmadığ
 |---|---|---|---|---|
 | COSMIC (Wayland), Pop!_OS 24.04 | uinput | portal, cosmic-screenshot, grim | liste ve odak | doğrulandı (canlı) |
 | X11, iç içe Xwayland sunucusunda denendi | XTEST | yerel Xlib | liste (EWMH / XQueryTree) | iç içe X sunucusunda doğrulandı: yerel ekran görüntüsü, pencere listesi, pano, XTEST girdisi |
-| GNOME (Wayland) | uinput | portal, gnome-screenshot, gnome-shell | yok: pencere listesi yok, odaklama yok | COSMIC içinde iç içe çalışan gerçek gnome-shell 46 üzerinde doğrulandı (ekran görüntüsü, pano, uygulama açma, imleç, yazma, acil durdurma); tam bir GNOME oturumu (portal, bildirimdeki Stop düğmesi, yerel Wayland klavye düzeni) henüz çalıştırılmadı |
-| KDE Plasma (Wayland) | uinput | portal, spectacle, grim | `ext_foreign_toplevel_list_v1` sunulan yerde liste çalışabilir (doğrulanmadı); odak yok | girdi, bileşiğin klavye düzeniyle yazma (us/tr/de), pano, uygulama açma ve acil durdurma iç içe çalışan gerçek KWin 5.27 üzerinde doğrulandı; ekran görüntüsü (portal, spectacle) ve Plasma 6 yalnızca mock testli |
+| GNOME (Wayland) | uinput | portal, gnome-screenshot, gnome-shell | yok: pencere listesi yok, odaklama yok | tam bir Fedora 45 oturumunda doğrulandı (GNOME Shell / Mutter 51, penceresiz sanal makine): GNOME'un bir kerelik "Allow apps to take screenshots" penceresi onaylandıktan sonra portal ekran görüntüsü (yanıtlanana kadar ilk çağrı 30 sn sonra zaman aşımına uğrar), 0,5 ekran görüntüsü pikseli içinde imleç, tıklama, kaydırma, sürükleme, tr ve us+de düzenleriyle yazma (etkin düzen GNOME giriş kaynaklarından), pano, çalışan Stop eylemli bildirim, acil durdurma; ayrıca COSMIC içinde iç içe çalışan gnome-shell 46 üzerinde |
+| KDE Plasma (Wayland) | uinput | portal, spectacle, grim | KWin 6.8'de yok (iki pencere listesi protokolünü de normal uygulamalara sunmaz); `ext_foreign_toplevel_list_v1` sunulan yerde liste çalışabilir (doğrulanmadı) | tam bir Fedora 45 oturumunda doğrulandı (Plasma / KWin 6.8.1, sanal makine): portal ve spectacle ekran görüntüleri, 0,5 piksel içinde imleç, tr+us yazma (etkin düzen KDE D-Bus'tan), data-control ile pano, Stop düğmeli ekran göstergesi (insan tıklaması yazmayı 17 ms'de durdurdu), PyQt6 test penceresi; ayrıca iç içe çalışan KWin 5.27 üzerinde |
 | wlroots: sway, Hyprland, river, labwc, Wayfire, niri | uinput | grim, portal | liste (`ext_foreign_toplevel_list_v1` veya wlr foreign-toplevel); odak wlr foreign-toplevel `activate` ile (önce simge durumundan çıkarır) | her şey (ekran görüntüsü, 1 ve 1,5 ölçekte girdi, us/tr/de düzenleriyle yazma, pano, pencere listesi ve odak, ekran göstergesi ve Stop düğmesi) iç içe çalışan gerçek sway, labwc ve Wayfire 0.8 üzerinde doğrulandı (Ubuntu noble paketleri); iki çıkışlı düzenler dahil (yan yana, üst üste, 1 ve 1,5 ölçek, döndürülmüş, negatif ve kaydırılmış başlangıç noktası); Hyprland, river ve niri yalnızca mock testli |
-| Gerçek X11 masaüstleri (GNOME, KDE, Xfce, Cinnamon, MATE, LXQt, i3, ...) | uinput veya XTEST yedeği | yerel Xlib, import, scrot, maim, xfce4-screenshooter, portal | liste ve odak (EWMH) | X11 kod yolları yukarıdaki iç içe sunucuda doğrulandı; gerçek bir X11 masaüstü veya pencere yöneticisi çalıştırılmadı, X11'de focus_window ve uinput doğrulanmadı |
+| Gerçek X11 masaüstleri (GNOME, KDE, Xfce, Cinnamon, MATE, LXQt, i3, ...) | uinput veya XTEST yedeği | yerel Xlib, import, scrot, maim, xfce4-screenshooter, portal | liste ve odak (EWMH) | LightDM'li Fedora 45 Xfce 4.20 / Xorg 21.1 üzerinde doğrulandı (sanal makine): yerel ekran görüntüsü, uinput ve XTEST ile imleç ve yazma (tr+us), pencere listesi ve kimlikle odaklama, 1,6 MB'a kadar pano, Stop düğmeli ekran göstergesi, soyulmuş ortamdan başlatma; diğer X11 masaüstleri ve pencere yöneticileri çalıştırılmadı |
 
 Wayland üzerinde GNOME'a özgü durumlar: pencere listesi ve `focus_window` yoktur (Mutter bu protokolü
 sunmaz), gösterge kaplama yerine bildirimdir ve gerçek imleç konumu alınamaz; bu yüzden işaretçi
@@ -140,7 +140,8 @@ hareketi yapay zekânın son götürdüğü konumdan başlar (bu arada fareyi oy
 noktaya geri sıçrar).
 
 Gerçek imleç konumunun okunması: X11'de `XQueryPointer`; Wayland'da birleştirici sunuyorsa bir
-`ext-image-copy-capture-v1` imleç oturumu (COSMIC, yeni wlroots, KDE, niri). `STEELHAND_POINTER_QUERY=0`
+`ext-image-copy-capture-v1` imleç oturumu (COSMIC, yeni wlroots, niri); KWin 6.8 ve Mutter bunu
+sunmaz, bu yüzden KDE ve GNOME'da hareket yapay zekânın son götürdüğü konumdan başlar. `STEELHAND_POINTER_QUERY=0`
 bu sorguyu kapatır.
 
 Flatpak ve Snap sandbox'ları algılanır ama özel olarak desteklenmez. Neyin çalışıp neyin çalışmadığını bildirin.
@@ -373,11 +374,17 @@ işaretçinin o an bulunduğu monitöre eşler; bu yüzden Steel Hand orada her 
 tutar ve monitör değiştirmek için ikinci bir sanal fareyle ortak kenarın üzerinden kısa bir göreli
 adım atar. Çok monitörlü düzenlerde herhangi bir düğmeye basılmadan önce birleştiricinin bildirdiği
 imleç konumu denetlenir; işaretçi hedeflenen yere inmediyse eylem reddedilir. Gerçek donanımda
-yalnızca tek bir kurulumda doğrulanmıştır: COSMIC, %175 ölçekli dizüstü paneli ve yanında %100 ölçekli
-HDMI monitör (hareketler, tıklamalar ve monitörler arası sürükleme 0,01 ekran görüntüsü pikseli içinde
-indi). Üç ve daha fazla monitör, üst üste dizilmiş gerçek monitörler, sunucu çalışırken monitör
-takıp çıkarma ve gerçek çok monitörlü KDE, GNOME ya da X11 yalnızca birim testleri veya iç içe
-birleştiricilerle kapsanmıştır. Kalibrasyon pencerelerinin üstü başka bir tam ekran pencereyle
+tek bir kurulumda doğrulanmıştır: COSMIC, %175 ölçekli dizüstü paneli ve yanında %100 ölçekli HDMI
+monitör (hareketler, tıklamalar ve monitörler arası sürükleme 0,01 ekran görüntüsü pikseli içinde
+indi). Sanal makinelerde üç monitörle (yan yana 1920x1080, 1280x1024, 1024x768) GNOME 51, Plasma 6.8
+ve Xfce/Xorg üzerinde doğrulanmıştır: otomatik kalibrasyon 5-7 sn, her monitörde hareket ve tıklamalar
+0,02 ekran görüntüsü pikseli içinde, monitörler arası sürükleme. Sunucu çalışırken düzen değişiklikleri
+de orada denenmiştir (bir monitörün kapatılması, üst üste, çapraz, 1,5 ölçek; X11'de gerçek bağlayıcı
+çıkarıp takma): bir sonraki işaretçi eylemi değişikliği fark eder, değişiklikten önce alınmış ekran
+görüntüsünün koordinatları yeni bir ekran görüntüsü alınana kadar reddedilir, yeni düzen kendiliğinden
+kalibre edilir, bilinen düzen kayıtlı kalibrasyonunu kullanır. Yansıtılan (mirror) monitörler kalibre
+edilemez; yan yana dizilene kadar işaretçi eylemleri reddedilir. Gerçek donanımda üç ve daha fazla
+monitör ile GNOME ve KDE'de fiziksel tak-çıkar çalıştırılmamıştır. Kalibrasyon pencerelerinin üstü başka bir tam ekran pencereyle
 örtülmemelidir.
 
 İşaretçi yolunun güvenlik kuralları: monitör düzeni okunamıyorsa ve birden çok monitör olduğuna dair
@@ -385,7 +392,8 @@ herhangi bir işaret varsa, işaretçi eylemleri kalibrasyonsuz eşlemeye düşm
 otomatik kalibrasyon bir düğme ya da tuş basılıyken asla başlamaz; kalibrasyonun hemen ardından
 koordinatsız eylemler reddedilir; yarıda başarısız olan bir sürükleme Escape ile iptal edilir (bu bir
 iletişim kutusunu da kapatabilir) ve düğme sürüklemenin başladığı yerde bırakılır. Sonradan takılan
-bir monitör bir sonraki işaretçi eyleminde fark edilir. Bir sürecin ilk işaretçi eylemi monitör düzeni
+bir monitör bir sonraki işaretçi eyleminde fark edilir ve düzen değişmeden önce alınmış ekran
+görüntüsünün koordinatları reddedilir. Bir sürecin ilk işaretçi eylemi monitör düzeni
 için 30 saniyeye kadar bekleyebilir (normalde bir saniyenin çok altında); okunamayan bir düzenin
 reddedilip reddedilmeyeceğine oturumun kendi çıkış sayısı karar verir, çekirdeğin DRM bağlayıcıları
 yalnızca yedektir.
@@ -448,18 +456,19 @@ denetler ve `RESULT: OK` ya da `PROBLEMS FOUND` yazar:
 
 ## Sınırlamalar
 
-- Çoklu monitör kullanımı gerçek donanımda yalnızca tek bir COSMIC iki monitörlü kurulumda
-  doğrulanmıştır (Çoklu monitör kalibrasyonu bölümüne bakın); diğer gerçek çok monitörlü masaüstleri
-  denenmemiştir. COSMIC'te bir uygulama işaretçiyi gizlediğinde iniş denetimi imleci okuyamaz ve çok
+- Çoklu monitör kullanımı gerçek donanımda tek bir COSMIC iki monitörlü kurulumda, sanal makinelerde
+  ise üç monitörle GNOME, KDE Plasma ve Xfce/Xorg üzerinde doğrulanmıştır (Çoklu monitör kalibrasyonu
+  bölümüne bakın); başka gerçek çok monitörlü donanım denenmemiştir. COSMIC'te bir uygulama işaretçiyi gizlediğinde iniş denetimi imleci okuyamaz ve çok
   monitörlü düzende işaretçi eylemleri reddedilir. Hyprland, river ve niri yalnızca mock testlidir. Qt
   yalnızca bir PyQt6 test penceresiyle denenmiştir (COSMIC'te yerel Wayland ve iç içe X sunucusunda
   xcb, `tests/test_qt_live.py`); büyük bir Qt/KDE uygulaması denenmemiştir.
 - Canlı bir COSMIC / Pop!_OS oturumunda; onun içinde iç içe çalışan gerçek sway, labwc, KWin 5.27,
   gnome-shell 46, Mutter ve Weston üzerinde (`tests/test_nested_live.py`,
   `tests/test_nested_input_live.py`); X11 için de iç içe bir Xwayland sunucusunda doğrulanmıştır
-  (tabloya bakın). İç içe bir bileşik tam bir masaüstü oturumu değildir: GNOME ve Plasma portalları,
-  yetkili spectacle, Plasma 6, GNOME'un bildirimdeki Stop düğmesi ve bu masaüstlerinde gerçek girdi
-  donanımı çalıştırılmamıştır. İç içe gerçek girdi paketinin tamamı (sway, labwc, Wayfire, KWin, gnome-shell,
+  (tabloya bakın). Tam masaüstü oturumları Fedora 45 canlı imajlarıyla penceresiz sanal makinelerde çalıştırılmıştır:
+  GNOME 51, Plasma 6.8.1 ve Xorg üzerinde Xfce 4.20 (tabloya bakın). Çalıştırılmayanlar: gerçek GNOME, KDE
+  ya da X11 donanımı, oralarda 1,5'in üstündeki ölçekler, X11 üzerinde Plasma, Xorg üzerinde GNOME,
+  Cinnamon, MATE ve diğer X11 masaüstleri. İç içe gerçek girdi paketinin tamamı (sway, labwc, Wayfire, KWin, gnome-shell,
   Mutter, Weston; 374 test, iç içe oturumda ekran görüntüsü arka ucu olmadığı için 25 test daha atlanır)
   en son güncel kodla, ana masaüstü boştayken geçmiştir; ana masaüstü kullanılırken çalıştırılamaz.
 - İstemciler: Claude Code'dan ve Claude Desktop'ın içinden uçtan uca kullanılmıştır (ekran görüntüsü,
@@ -467,6 +476,7 @@ denetler ve `RESULT: OK` ya da `PROBLEMS FOUND` yazar:
   işaretçi hareketi). ChatGPT masaüstü uygulamasından (Codex) yalnızca tek bir çağrı denenmiştir: sunucuyu başlatıp
   iki monitörün ekran görüntüsünü almıştır; o istemciden girdi eylemleri sürülmemiştir.
 - Wayland üzerinde GNOME: pencere listesi yok, `focus_window` yok, kaplama yerine bildirim, gerçek
+  imleç konumu yok. Wayland üzerinde KDE Plasma 6.8: pencere listesi yok, `focus_window` yok, gerçek
   imleç konumu yok. `focus_window` X11 pencere yöneticileri, COSMIC ve wlr foreign-toplevel sunan wlroots
   bileşikleri için uygulanmıştır; Wayland üzerinde KDE Plasma ve Weston'da bunun için bir odak protokolü yoktur.
 - Birden çok klavye düzeni tanımlıysa ve etkin olan algılanamıyorsa yalnızca hepsinde aynı olan

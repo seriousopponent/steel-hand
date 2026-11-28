@@ -126,10 +126,10 @@ have not been run on a real desktop of that kind.
 |---|---|---|---|---|
 | COSMIC (Wayland), Pop!_OS 24.04 | uinput | portal, cosmic-screenshot, grim | list and focus | verified (live) |
 | X11, tested in a nested Xwayland server | XTEST | native Xlib | list (EWMH / XQueryTree) | verified in the nested X server: native screenshot, window list, clipboard, XTEST input |
-| GNOME (Wayland) | uinput | portal, gnome-screenshot, gnome-shell | not available: no window list, no focus | verified on real gnome-shell 46 running nested inside COSMIC (screenshot, clipboard, app launch, pointer, typing, kill switch); a full GNOME session (portal, notification Stop button, native Wayland keymap) is not yet run |
-| KDE Plasma (Wayland) | uinput | portal, spectacle, grim | list may work where `ext_foreign_toplevel_list_v1` is advertised (unverified); focus not available | input, typing with the compositor keymap (us/tr/de), clipboard, app launch and kill switch verified on real KWin 5.27 running nested; screenshots (portal, spectacle) and Plasma 6 are mock-tested only |
+| GNOME (Wayland) | uinput | portal, gnome-screenshot, gnome-shell | not available: no window list, no focus | verified in a full Fedora 45 session (GNOME Shell / Mutter 51, headless VM): portal screenshot after GNOME's one-time "Allow apps to take screenshots" dialog (until it is answered the first call times out after 30 s), pointer within 0.5 screenshot px, clicks, scroll, drag, typing with tr and us+de (active layout from GNOME input sources), clipboard, notification with a working Stop action, kill switch; also on gnome-shell 46 running nested inside COSMIC |
+| KDE Plasma (Wayland) | uinput | portal, spectacle, grim | not available on KWin 6.8 (it offers neither window-list protocol to normal apps); list may work where `ext_foreign_toplevel_list_v1` is advertised (unverified) | verified in a full Fedora 45 session (Plasma / KWin 6.8.1, VM): portal and spectacle screenshots, pointer within 0.5 px, tr+us typing (active layout from KDE D-Bus), clipboard via data-control, overlay with Stop (a human click halted typing in 17 ms), PyQt6 test window; also on KWin 5.27 running nested |
 | wlroots: sway, Hyprland, river, labwc, Wayfire, niri | uinput | grim, portal | list (`ext_foreign_toplevel_list_v1` or wlr foreign-toplevel); focus via wlr foreign-toplevel `activate` (un-minimises first) | everything (screenshot, input at scale 1 and 1.5, typing with us/tr/de keymaps, clipboard, window list and focus, overlay and Stop button) verified on real sway, labwc and Wayfire 0.8 running nested (Ubuntu noble packages), including two-output layouts (side by side, stacked, scales 1 and 1.5, rotated, negative and offset origin); Hyprland, river and niri mock-tested only |
-| X11 on real desktops (GNOME, KDE, Xfce, Cinnamon, MATE, LXQt, i3, ...) | uinput, or XTEST fallback | native Xlib, import, scrot, maim, xfce4-screenshooter, portal | list and focus (EWMH) | the X11 code paths were verified in the nested server above; no real X11 desktop or window manager has been run, focus_window and uinput on X11 are not verified |
+| X11 on real desktops (GNOME, KDE, Xfce, Cinnamon, MATE, LXQt, i3, ...) | uinput, or XTEST fallback | native Xlib, import, scrot, maim, xfce4-screenshooter, portal | list and focus (EWMH) | verified on Fedora 45 Xfce 4.20 / Xorg 21.1 with LightDM (VM): native screenshot, uinput and XTEST pointer and typing (tr+us), window list and focus by id, clipboard up to 1.6 MB, overlay with Stop, start from a stripped environment; other X11 desktops and window managers have not been run |
 
 GNOME on Wayland specifics: there is no window list and no `focus_window` (Mutter exposes no
 protocol), the indicator is a notification instead of an overlay, and the real cursor position is
@@ -137,8 +137,9 @@ not available, so a pointer glide starts from the last position the AI moved to 
 mouse meanwhile, the first step jumps back to that point).
 
 Reading the real cursor position: X11 uses `XQueryPointer`; on Wayland an
-`ext-image-copy-capture-v1` cursor session is used (COSMIC, recent wlroots, KDE, niri) where the
-compositor offers it. `STEELHAND_POINTER_QUERY=0` disables the query.
+`ext-image-copy-capture-v1` cursor session is used (COSMIC, recent wlroots, niri) where the
+compositor offers it; KWin 6.8 and Mutter do not, so on KDE and GNOME a glide starts from the last
+position the AI moved to. `STEELHAND_POINTER_QUERY=0` disables the query.
 
 Flatpak and Snap sandboxes are detected but not specially supported. Please report what works and
 what does not.
@@ -369,10 +370,17 @@ it onto the monitor the pointer is currently on, so Steel Hand keeps one mapping
 and switches monitors with a short relative hop across the shared edge from a second virtual mouse.
 On layouts with several monitors the compositor's own cursor position is checked before any button
 is pressed; if the pointer did not land where aimed, the action is refused. Verified on real
-hardware on one setup only: COSMIC with a laptop panel at 175% and an HDMI monitor at 100% side by
-side (moves, clicks and a cross-monitor drag landed within 0.01 screenshot px). Three or more
-monitors, stacked real monitors, hot-plugging while the server runs and real multi-monitor KDE,
-GNOME or X11 are covered by unit tests or nested compositors only. The calibration windows must not
+hardware on one setup: COSMIC with a laptop panel at 175% and an HDMI monitor at 100% side by side
+(moves, clicks and a cross-monitor drag landed within 0.01 screenshot px). Verified in virtual
+machines with three monitors (1920x1080, 1280x1024, 1024x768 side by side) on GNOME 51, Plasma 6.8
+and Xfce/Xorg: automatic calibration in 5 to 7 s, moves and clicks within 0.02 screenshot px on
+every monitor, cross-monitor drag. Layout changes while the server runs were tested there too (a
+monitor disabled, stacked, diagonal, 1.5x scale; on X11 a real connector unplug and replug): the
+next pointer action notices the change, coordinates from a screenshot taken before it are refused
+until a new screenshot is taken, a new layout is calibrated automatically and a known one reuses its
+stored calibration. Mirrored monitors cannot be calibrated, so pointer actions are refused until
+they are arranged side by side. Three or more monitors on real hardware and physical hot-plug on
+GNOME and KDE have not been run. The calibration windows must not
 be covered by another fullscreen window.
 
 Safety rules of the pointer path: when the monitor layout cannot be read and there is any sign of
@@ -380,7 +388,8 @@ several monitors, pointer actions are refused instead of using the uncalibrated 
 automatic calibration never starts while a button or key is held; right after it ran, actions
 without a coordinate are refused; a drag that fails part-way is cancelled with Escape (which may
 also close a dialog) and the button is released at the drag start. A hot-plugged monitor is
-noticed on the next pointer action. The first pointer action of a process may wait up to 30 s for
+noticed on the next pointer action, and coordinates from a screenshot taken before the layout
+changed are refused. The first pointer action of a process may wait up to 30 s for
 the monitor layout (normally well under a second); whether an unreadable layout is refused is
 decided by the session's own output count, the kernel's DRM connectors being only a fallback.
 
@@ -441,8 +450,9 @@ input and prints `RESULT: OK` or `PROBLEMS FOUND`:
 
 ## Limitations
 
-- Multi-monitor use was verified on real hardware on a single COSMIC two-monitor setup (see
-  Multi-monitor calibration); other real multi-monitor desktops are untested. When an application
+- Multi-monitor use was verified on real hardware on a single COSMIC two-monitor setup, and with
+  three monitors on GNOME, KDE Plasma and Xfce/Xorg in virtual machines (see Multi-monitor
+  calibration); other real multi-monitor hardware is untested. When an application
   hides the pointer on COSMIC, the landing check cannot read the cursor and pointer actions on a
   multi-monitor layout are refused. Hyprland, river and niri are mock-tested only. Qt was
   exercised with a PyQt6 test window only (native Wayland on COSMIC and xcb in a nested X server,
@@ -450,9 +460,9 @@ input and prints `RESULT: OK` or `PROBLEMS FOUND`:
 - Verified on a live COSMIC / Pop!_OS session; on real sway, labwc, KWin 5.27, gnome-shell 46,
   Mutter and Weston running nested inside it (`tests/test_nested_live.py`,
   `tests/test_nested_input_live.py`); and, for X11, in a nested Xwayland server (see the table).
-  A nested compositor is not a full desktop session: the GNOME and Plasma portals, an authorised
-  spectacle, Plasma 6, GNOME's notification Stop button and real input hardware on those desktops
-  have not been run. The whole nested real-input suite (sway, labwc, Wayfire, KWin, gnome-shell, Mutter,
+  Full desktop sessions were run in headless virtual machines from the Fedora 45 live images: GNOME 51,
+  Plasma 6.8.1 and Xfce 4.20 on Xorg (see the table). Not run: real GNOME, KDE or X11 hardware,
+  scale factors above 1.5 there, Plasma on X11, GNOME on Xorg, Cinnamon, MATE and other X11 desktops. The whole nested real-input suite (sway, labwc, Wayfire, KWin, gnome-shell, Mutter,
   Weston; 374 tests, 25 more skipped where a nested session has no screenshot backend) last passed
   on the current code with the host desktop idle; it cannot run while the host is in use.
 - Clients: used end to end from Claude Code and from inside Claude Desktop (screenshot, window
@@ -460,7 +470,8 @@ input and prints `RESULT: OK` or `PROBLEMS FOUND`:
   two monitors). From the ChatGPT desktop app (Codex) only one call was exercised: it started the server and
   took a screenshot of both monitors; input actions have not been driven from that client.
 - GNOME on Wayland: no window list, no `focus_window`, notification instead of overlay, no real
-  cursor position. `focus_window` is implemented for X11 window managers, COSMIC and wlroots compositors that
+  cursor position. KDE Plasma 6.8 on Wayland: no window list, no `focus_window`, no real cursor
+  position. `focus_window` is implemented for X11 window managers, COSMIC and wlroots compositors that
   offer wlr foreign-toplevel; KDE Plasma and Weston on Wayland have no focus protocol for it.
 - If several keyboard layouts are configured and the active one cannot be detected, only characters
   that are identical in all of them are typed directly; the rest need the clipboard.
