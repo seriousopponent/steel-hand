@@ -641,3 +641,43 @@ class OpenPathSchemes(unittest.TestCase):
                 with self.assertRaises(apps.AppError, msg=bad):
                     apps.open_path(bad)
         m.assert_not_called()
+
+
+class X11ClientListGaps(unittest.TestCase):
+    """_x11_collect with a scripted X connection (no X server)."""
+
+    class Conn:
+        root = 1
+
+        def __init__(self, client_list, active):
+            self.client_list, self.active = client_list, active
+
+        def get_window_list(self, win, prop):
+            return {"_NET_CLIENT_LIST": self.client_list, "_NET_ACTIVE_WINDOW": [self.active],
+                    "_NET_WM_WINDOW_TYPE": [], "_NET_WM_STATE": [77]}.get(prop)
+
+        def attrs(self, win):
+            from steelhand import _x11
+            return mock.Mock(map_state=_x11.IsViewable, override_redirect=False, width=1920, height=1080)
+
+        def atom_name(self, a):
+            return "_NET_WM_STATE_FULLSCREEN" if a == 77 else "UTF8_STRING"
+
+        def get_text_property(self, win, prop):
+            return "Steel Hand input harness"
+
+        def get_wm_class(self, win):
+            return ("input_harness.py", "Input_harness.py")
+
+        def root_origin(self, win):
+            return (0, 0)
+
+        def take_errors(self):
+            return []
+
+    def test_active_fullscreen_window_missing_from_the_client_list(self):
+        out, ewmh = apps._x11_collect(self.Conn([], 0xa00003))
+        self.assertTrue(ewmh)
+        self.assertEqual([(d["id"], d["focused"], d["fullscreen"]) for _w, d in out], [("0xa00003", True, True)])
+        out, _ = apps._x11_collect(self.Conn([0xa00003, 0xc0000c], 0xc0000c))     # normal case unchanged
+        self.assertEqual([d["id"] for _w, d in out], ["0xa00003", "0xc0000c"])

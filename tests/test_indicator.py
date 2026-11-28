@@ -1019,6 +1019,72 @@ class TestReviewFixes(unittest.TestCase):
         self.assertIn("pycairo is NOT installed", info["overlay_unavailable"])
         self.assertIn("python3-cairo", info["overlay_unavailable"])
 
+    def test_missing_gi_cairo_bridge(self):
+        # Debian 12 Plasma (X11): pycairo present, python3-gi-cairo missing -> doctor chose the X11
+        # overlay, which then could not draw (KeyError: could not find foreign type Context)
+        with mock.patch.object(ind, "pycairo_problem", return_value=None), \
+                mock.patch.object(ind, "gi_cairo_problem", return_value="ImportError: No module named 'gi._gi_cairo'"), \
+                mock.patch.object(ind, "candidates", return_value=["x11", "notify"]), \
+                mock.patch.dict(os.environ, {"STEELHAND_INDICATOR": "",
+                                             "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent/bus"}):
+            info = ind.backend_info()
+            self.assertFalse(info["probes"]["x11"]["ok"])
+            self.assertIn("python3-gi-cairo", info["overlay_unavailable"])
+            self.assertNotEqual(info["backend"], "x11-overlay")
+            with self.assertRaises(ind.Unavailable) as cm:
+                ind.GtkOverlay()
+            self.assertIn("python3-gi-cairo", str(cm.exception))
+
+    @unittest.skipIf(cairo is None, "pycairo missing")
+    def test_text_engine_without_gi_cairo_bridge_uses_toy_text(self):
+        with mock.patch.object(ind, "gi_cairo_problem", return_value="ImportError: x"):
+            te = ind.TextEngine()
+        self.assertIsNone(te.pango)
+        self.assertGreater(te.measure("<b>Stop</b>"), 10)
+
+    def test_x11_banner_sits_inside_the_work_area(self):
+        # Ubuntu 24.04 GNOME on Xorg: the banner was drawn over GNOME Shell's top bar, which takes
+        # every click there -- the human could not press Stop.  It now goes below the panel.
+        mon = (0, 0, 1920, 1080)
+        self.assertEqual(ind.banner_area(mon, (0, 32, 1920, 1048)), (0, 32, 1920, 1048))
+        self.assertEqual(ind.banner_area((1920, 0, 1280, 1024), (0, 32, 3200, 1048)), (1920, 32, 1280, 992))
+        self.assertEqual(ind.banner_area(mon, (0, 0, 0, 0)), mon)                # no work area known
+        self.assertEqual(ind.banner_area(mon, (3000, 0, 800, 600)), mon)         # another monitor's
+        self.assertEqual(ind.banner_area(mon, None), mon)
+        lay = ind.Controller(out_fd=self.w, stop_path=os.path.join(self.dir, "STOP")).measure_banner(ind.TextEngine(), 1920) \
+            if cairo is not None else {"w": 600, "h": 30, "btn": (500, 3, 90, 24)}
+        hb = ind.hitbox_rect(ind.banner_area(mon, (0, 32, 1920, 1048)), lay, "top")
+        self.assertGreaterEqual(hb[1], 32 - ind.HITBOX_PAD)                   # below the 32 px bar
+
+    @unittest.skipIf(cairo is None, "pycairo missing")
+    def test_gtk_overlay_places_banner_and_hitbox_in_the_work_area(self):
+        ov = object.__new__(ind.GtkOverlay)
+        ov.ctl = ind.Controller(out_fd=self.w, stop_path=os.path.join(self.dir, "STOP"))
+        ov.te = ind.TextEngine()
+        ov.argb = True
+
+        class Mon:
+            def __init__(self, g, w):
+                self.g, self.w = g, w
+
+            def get_geometry(self):
+                return mock.Mock(x=self.g[0], y=self.g[1], width=self.g[2], height=self.g[3])
+
+            def get_workarea(self):
+                return mock.Mock(x=self.w[0], y=self.w[1], width=self.w[2], height=self.w[3])
+        mons = [Mon((0, 0, 1920, 1080), (0, 32, 1920, 1048))]
+        ov.disp = mock.Mock(get_n_monitors=lambda: 1, get_monitor=lambda i: mons[i])
+        ov.mons = ov._monitors()
+        ov.areas = ov._banner_areas()
+        ov.lays = [ov.ctl.measure_banner(ov.te, a[2]) for a in ov.areas]
+        x, y, w, h = ov._geom(0, "banner")
+        self.assertEqual(y, 32 + ind.BANNER_MARGIN)
+        with mock.patch.object(ov, "_destroy_all"), mock.patch.object(ov.ctl, "update"):
+            ov.rgba, ov.screen = True, mock.Mock(is_composited=lambda: True)
+            ov._rebuild()
+        box = ov.ctl.hitboxes[0]
+        self.assertGreater(box[1] * 1080, 32 - ind.HITBOX_PAD - 0.5)
+
     # F13: a helper that stops reading can never block the server
     def test_send_never_blocks_on_a_stuck_helper(self):
         home = tempfile.mkdtemp(prefix="sh-ind-stall-")

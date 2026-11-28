@@ -750,6 +750,32 @@ def auto_enabled() -> bool:
         "0", "false", "no", "off")
 
 
+def popup_fallback(session: str, wanted: list, actual: list) -> list[int]:
+    """Indices of calibration windows the window manager did not put on their monitor that are to be
+    replaced by override-redirect windows -- X11 only (Wayland has no such windows), [] otherwise."""
+    if session != "x11":
+        return []
+    return [k for k, w in enumerate(wanted)
+            if k >= len(actual) or actual[k] is None or [round(v) for v in actual[k]] != [round(v) for v in w]]
+
+
+def in_layout_hole(d, rects, margin: float = 2.0) -> bool:
+    """Would device point d (normalized) land outside every monitor if the compositor maps the
+    device onto the layout's bounding box?  Such probe motions may produce no event at all (niri
+    26.04 ignores an absolute move off every output; wlroots / KWin clamp it onto the nearest one),
+    so a missing event there says nothing about overlapping windows.  rects: logical (x, y, w, h)."""
+    rects = [r for r in rects if r and r[2] > 0 and r[3] > 0]
+    if not rects:
+        return False
+    x0 = min(r[0] for r in rects)
+    y0 = min(r[1] for r in rects)
+    x1 = max(r[0] + r[2] for r in rects)
+    y1 = max(r[1] + r[3] for r in rects)
+    gx, gy = x0 + d[0] * (x1 - x0), y0 + d[1] * (y1 - y0)
+    return not any(r[0] - margin <= gx < r[0] + r[2] + margin and r[1] - margin <= gy < r[1] + r[3] + margin
+                   for r in rects)
+
+
 def run_child(path: str | None = None, timeout: float = AUTO_TIMEOUT_S, poll=None, points: int = 4,
               python: str | None = None) -> dict:
     """Run ``python -m steelhand.calibrate --json --if-needed --auto`` in its own process group (GTK
@@ -976,10 +1002,16 @@ def _run(points, timeout, write, path, stopped, auto, verify) -> dict:
     events: list[tuple[float, int, float, float]] = []
     enters: list[tuple[float, int, float, float]] = []
     state = {"ready": set(), "error": None, "sets": [], "missing": [], "crossings": [], "gain": [],
-             "verify": None}
+             "verify": None, "holes": []}
     windows = []
-    for i in range(len(gmons)):
-        w = Gtk.Window(title=f"Steel Hand calibration {i + 1}/{len(gmons)}")
+    def make_window(i, popup=False):
+        """One calibration window for target area i: fullscreened on its monitor, or (popup, X11
+        only) an override-redirect window placed on the monitor's rectangle, for window managers
+        that put every new window on the focused output (i3 4.25)."""
+        if popup:
+            w = Gtk.Window(type=Gtk.WindowType.POPUP)
+        else:
+            w = Gtk.Window(title=f"Steel Hand calibration {i + 1}/{len(gmons)}")
         w.set_decorated(False)
         area = Gtk.DrawingArea()
         area.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.ENTER_NOTIFY_MASK)
@@ -1018,11 +1050,25 @@ def _run(points, timeout, write, path, stopped, auto, verify) -> dict:
                 state["ready"].add(idx)
             return False
 
-        w.connect("window-state-event", on_state)
-        # (no present(): COSMIC moves an activated window to the active output)
-        w.fullscreen_on_monitor(w.get_screen(), gidx[i])
+        if popup:
+            lx, ly, lw, lh = gmons[i]["logical"]
+            w.move(lx, ly)
+            w.set_default_size(lw, lh)
+            w.resize(lw, lh)
+
+            def on_map(_w, _e, idx=i):
+                state["ready"].add(idx)
+                return False
+            w.connect("map-event", on_map)
+        else:
+            w.connect("window-state-event", on_state)
+            # (no present(): COSMIC moves an activated window to the active output)
+            w.fullscreen_on_monitor(w.get_screen(), gidx[i])
         w.show_all()
-        windows.append(w)
+        return w
+
+    for i in range(len(gmons)):
+        windows.append(make_window(i))
 
     loop = GLib.MainLoop()
     t_start = time.monotonic()
@@ -1064,7 +1110,10 @@ def _run(points, timeout, write, path, stopped, auto, verify) -> dict:
                     if evs:
                         break
                 if not evs:
-                    missing.append((dx, dy))
+                    if in_layout_hole((dx, dy), [m["logical"] for m in mons]):
+                        state["holes"].append((dx, dy))     # (niri ignores moves off every output)
+                    else:
+                        missing.append((dx, dy))
                     continue
                 _t, idx, x, y = evs[0]        # the event caused by OUR move
                 samples.append({"d": (dx + attempt * 1e-4, dy), "monitor": idx, "local": (x, y)})
@@ -1277,6 +1326,43 @@ def _run(points, timeout, write, path, stopped, auto, verify) -> dict:
                 GLib.idle_add(refix)
                 time.sleep(1.0)
             state["placement_attempts"] = attempt + 1
+            wrong = popup_fallback(_env.session_type(), [m["logical"] for m in gmons], actual) if bad else []
+            if wrong:
+                # i3-like WMs: every new window lands on the focused output whatever was asked; on
+                # X11 an override-redirect window can be put on each monitor directly
+                swapped = threading.Event()
+
+                def to_popups(ks=wrong):
+                    try:
+                        for k in ks:
+                            state["ready"].discard(k)
+                            windows[k].destroy()
+                            windows[k] = make_window(k, popup=True)
+                    finally:
+                        swapped.set()
+                    return False
+                GLib.idle_add(to_popups)
+                swapped.wait(2.0)
+                end = time.monotonic() + 2.0
+                while len(state["ready"]) < len(windows) and time.monotonic() < end:
+                    time.sleep(0.05)
+                time.sleep(0.3)
+                done = threading.Event()
+                actual = []
+
+                def where2():
+                    try:
+                        for w in windows:
+                            m = disp.get_monitor_at_window(w.get_window()) if w.get_window() else None
+                            g = m.get_geometry() if m is not None else None
+                            actual.append([g.x, g.y, g.width, g.height] if g is not None else None)
+                    finally:
+                        done.set()
+                    return False
+                GLib.idle_add(where2)
+                done.wait(2.0)
+                bad = misplaced([m["logical"] for m in gmons], actual)
+                state["placement"] = "override-redirect for %d window(s)" % len(wrong)
             if bad:
                 state["error"] = ("the compositor did not put each calibration window on the monitor it "
                                   "was fullscreened on (" + "; ".join(bad) + "), so the measurement "
@@ -1442,6 +1528,7 @@ def _run(points, timeout, write, path, stopped, auto, verify) -> dict:
                     if not any(c.get("to") == n and c.get("conclusive") for c in state["crossings"])]
     result = {"monitors": mons, "pixel_source": pixel_source, "fingerprint": fp,
               "samples": sum(len(st["samples"]) for st in state["sets"]), "missing": state["missing"],
+              "hole_misses": len(state["holes"]), "placement": state.get("placement"),
               "crossings": state["crossings"], "relative_gain": state["gain"],
               "error": state["error"] or build_err, "written": False}
     if result["error"]:

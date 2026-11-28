@@ -110,11 +110,27 @@ def _uid_of(path: str) -> int:
     return os.stat(path).st_uid
 
 
+def _x11_socket_listening(n: int) -> bool:
+    """Something accepts connections on /tmp/.X11-unix/X<n> (connect only; nothing is sent)."""
+    import socket
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(0.5)
+        s.connect(os.path.join(_X11_DIR, "X%d" % n))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
 def _dm_x11_server_of_our_session(n: int) -> bool:
     """A display manager's X server (socket and lock owned by root: LightDM, SDDM or legacy GDM on
     X11 run Xorg as root, seen with LightDM on Fedora 45 Xfce): ours only while it is alive and
     logind says a local X11 login session of OUR uid runs on :n.  The greeter's server (logind
-    session of the display manager's user) and another user's session never qualify."""
+    session of the display manager's user) and another user's session never qualify.
+    Alive: the lock names a live process; SDDM's Xorg (-displayfd, seen on Debian 12 Plasma)
+    leaves no lock file at all, so without one the socket must accept a connection."""
     try:
         if _uid_of(_X11_LOCK % n) != 0:
             return False
@@ -122,6 +138,9 @@ def _dm_x11_server_of_our_session(n: int) -> bool:
             pid = int(f.read().strip() or "0")
         if pid <= 0 or not os.path.exists("%s/%d" % (_PROC, pid)):
             return False                        # stale lock: the server is gone
+    except FileNotFoundError:
+        if not _x11_socket_listening(n):
+            return False                        # no lock and nobody listening: the server is gone
     except (OSError, ValueError):
         return False
     me = str(os.getuid())
@@ -145,10 +164,19 @@ def _x11_server_is_ours(n: int) -> bool:
             # root's: a display manager's server, ours only for our own login session; any other
             # user's server (e.g. the greeter's :0) never
             return owner == 0 and me != 0 and _dm_x11_server_of_our_session(n)
-        if _uid_of(_X11_LOCK % n) != me:
-            return False
-        with open(_X11_LOCK % n) as f:
-            pid = int(f.read().strip() or "0")
+        try:
+            lock_uid = _uid_of(_X11_LOCK % n)
+        except FileNotFoundError:
+            lock_uid = None
+        if lock_uid is None:
+            # GDM's rootless Xorg (-displayfd; Ubuntu 24.04 "GNOME on Xorg") writes no lock file:
+            # the server is the process of ours that accepts on the socket (SO_PEERCRED)
+            pid = _socket_peer(os.path.join(_X11_DIR, "X%d" % n), me) or 0
+        else:
+            if lock_uid != me:
+                return False
+            with open(_X11_LOCK % n) as f:
+                pid = int(f.read().strip() or "0")
         if pid <= 0 or _uid_of("/proc/%d" % pid) != me:
             return False                        # stale lock (server gone) or not our process
         theirs = _proc_env_var(pid, "XDG_RUNTIME_DIR")
@@ -590,7 +618,7 @@ def _target_session(uid: int, base: dict) -> tuple[dict | None, str]:
     every fork) when it is a graphical session of ours, else the user's primary graphical session
     (logind's "Display" of the user).  -> (properties, how it was chosen)."""
     props = ["-p", "Id", "-p", "User", "-p", "Type", "-p", "Desktop", "-p", "Display", "-p", "Remote",
-             "-p", "Active", "-p", "State"]
+             "-p", "Active", "-p", "State", "-p", "Seat"]
     own = (_read_text("%s/self/sessionid" % _PROC) or "").strip()
     if own.isdigit() and own != _NO_AUDIT_SESSION:
         s = _loginctl(["show-session", own] + props, base)
@@ -601,6 +629,26 @@ def _target_session(uid: int, base: dict) -> tuple[dict | None, str]:
         s = _loginctl(["show-session", disp] + props, base)
         if s.get("User") == str(uid) and s.get("Type") in ("wayland", "x11"):
             return s, "the user's graphical session %s" % disp
+    # logind's "Display" is the user's FIRST session; when that one is an ssh / service login, a
+    # compositor started later on a VT (river, sway, Hyprland, niri from the console: libseat makes
+    # that session Type=wayland) is not it.  Take a local graphical session of ours, active first.
+    found = []
+    for sid in _loginctl(["show-user", str(uid), "-p", "Sessions"], base).get("Sessions", "").split():
+        if sid == disp:
+            continue
+        s = _loginctl(["show-session", sid] + props, base)
+        if s.get("User") == str(uid) and s.get("Type") in ("wayland", "x11") and s.get("Remote") != "yes" \
+                and s.get("State") in ("active", "online", ""):
+            found.append(s)
+    if found:
+        found.sort(key=lambda s: s.get("Active") != "yes")
+        return found[0], "the user's local graphical session %s" % found[0].get("Id")
+    # `startx` (i3, Openbox, ...) from a console login: logind keeps that session Type=tty; take the
+    # active seat session (its processes / sockets are still validated by the sources)
+    for sid in _loginctl(["show-user", str(uid), "-p", "Sessions"], base).get("Sessions", "").split():
+        s = _loginctl(["show-session", sid] + props, base)
+        if s.get("User") == str(uid) and s.get("Seat") and s.get("Remote") != "yes" and s.get("Active") == "yes":
+            return s, "the user's active seat session %s (Type=%s)" % (sid, s.get("Type") or "?")
     return None, "no graphical login session of uid %d" % uid
 
 
@@ -611,6 +659,28 @@ def _manager_session(uid: int, base: dict) -> str | None:
     for sid in _loginctl(["show-user", str(uid), "-p", "Sessions"], base).get("Sessions", "").split():
         st = _loginctl(["show-session", sid, "-p", "Class", "-p", "User"], base)
         if st.get("Class") in ("manager", "manager-early") and st.get("User") == str(uid):
+            return sid
+    # systemd < 256 (Debian 12: 252) registers no Class=manager session, but `systemd --user` still
+    # has an audit session of its own that everything it starts inherits (Plasma 5.27's kwin_wayland
+    # and plasmashell; the login session holds only startplasma-wayland, without a display)
+    return _user_manager_audit_session(uid)
+
+
+def _user_manager_audit_session(uid: int) -> str | None:
+    """Audit session id of our `systemd --user` process, or None."""
+    try:
+        pids = [n for n in os.listdir(_PROC) if n.isdigit()]
+    except OSError:
+        return None
+    for pid in pids:
+        st = _proc_status(pid)
+        if st is None or st["uid"] != uid or st.get("name") != "systemd":
+            continue
+        argv = (_read_text("%s/%s/cmdline" % (_PROC, pid)) or "").split("\0")
+        if "--user" not in argv:
+            continue
+        sid = (_read_text("%s/%s/sessionid" % (_PROC, pid)) or "").strip()
+        if sid.isdigit() and sid != "4294967295":        # (unset)
             return sid
     return None
 
@@ -791,11 +861,13 @@ def _recover(info: dict) -> None:
             target, how = _target_session(uid, base)
             info["login_session"] = how
         typ = (target or {}).get("Type", "")
+        if typ == "tty":
+            typ = ""      # a console login running `startx` / a compositor: decide by what is live
         socks = _live_wayland_sockets(rd, uid) if typ in ("wayland", "") else []
         if socks:
             put("WAYLAND_DISPLAY", socks[0], "live socket %s/%s%s" % (rd, socks[0],
                 ", 1 of %d" % len(socks) if len(socks) > 1 else ""))
-        if typ in ("x11", "wayland") or socks:
+        if typ in ("x11", "wayland") or socks or (not typ and x11_display()):
             d = (target or {}).get("Display", "")
             m = re.fullmatch(r":(\d+)(?:\.\d+)?", d)
             d = d if m and _x11_server_is_ours(int(m.group(1))) else x11_display()
@@ -806,6 +878,10 @@ def _recover(info: dict) -> None:
             src = "logind session %s" % target.get("Id")
             if typ == "x11" or (typ == "wayland" and e.get("WAYLAND_DISPLAY")):
                 put("XDG_SESSION_TYPE", typ, src)
+            elif not typ:
+                put("XDG_SESSION_TYPE", "wayland" if rec.get("WAYLAND_DISPLAY") else "x11",
+                    "live %s of logind session %s" % ("Wayland socket" if rec.get("WAYLAND_DISPLAY") else "X server",
+                                                       target.get("Id")))
             if target.get("Desktop"):
                 put("XDG_CURRENT_DESKTOP", target["Desktop"], src)
                 put("XDG_SESSION_DESKTOP", target["Desktop"], src)
@@ -818,6 +894,16 @@ def _recover(info: dict) -> None:
             if ce:
                 label = "compositor pid %d (%s) of %s" % (pid, (_proc_status(pid) or {}).get("name", "?"),
                                                           e["WAYLAND_DISPLAY"])
+                for k in _DESKTOP_VARS:
+                    put(k, ce.get(k, ""), label)
+        m = re.fullmatch(r":(\d+)(?:\.\d+)?", e.get("DISPLAY", "")) if rec.get("DISPLAY") else None
+        if m and not any(e.get(k) for k in _DESKTOP_VARS):
+            # the same for an X server of ours (GDM's rootless Xorg: logind has no Desktop for the
+            # autologin session; Xorg itself runs with the session's XDG_CURRENT_DESKTOP)
+            pid = _socket_peer(os.path.join(_X11_DIR, "X%s" % m.group(1)), uid)
+            ce = _proc_environ(pid) if pid else None
+            if ce:
+                label = "X server pid %d (%s) of %s" % (pid, (_proc_status(pid) or {}).get("name", "?"), e["DISPLAY"])
                 for k in _DESKTOP_VARS:
                     put(k, ce.get(k, ""), label)
         if rec.get("WAYLAND_DISPLAY") or rec.get("DISPLAY"):
@@ -1181,6 +1267,15 @@ def _gnome_parse(monitors, logical) -> list[dict]:
     return _to_pixel_space(res, logical=True)
 
 
+def _unique_names(mons: list[dict]) -> None:
+    """Monitor names must tell monitors apart (calibration maps by name): GDK 3 knows only the
+    model, "Unknown" for every QEMU head on river -> "Unknown-1", "Unknown-2", ..."""
+    names = [m["name"] for m in mons]
+    for i, m in enumerate(mons):
+        if names.count(m["name"]) > 1:
+            m["name"] = "%s-%d" % (m["name"], i + 1)
+
+
 def _mons_gdk() -> list[dict]:
     try:
         import gi
@@ -1199,6 +1294,7 @@ def _mons_gdk() -> list[dict]:
                             s, m == prim, "gdk"))
         if res and not any(m["primary"] for m in res):
             res[0]["primary"] = True
+        _unique_names(res)
         return _rebase(res)
     except Exception:  # noqa: BLE001
         return []
@@ -1302,7 +1398,9 @@ def monitors() -> list[dict]:
                 order = [_mons_kde]
             elif d == "wlroots":
                 order = [_mons_xdg_output]   # exact capture geometry; wlr-randr's scale is a rounded wl_fixed
-            order += [_mons_wlr, _mons_kde, _mons_cosmic, _mons_gnome]
+            # (xdg-output for any other compositor too: river 0.3 sets no XDG_CURRENT_DESKTOP, and
+            # without wlr-randr the GDK fallback named all three outputs "Unknown")
+            order += [_mons_wlr, _mons_xdg_output, _mons_kde, _mons_cosmic, _mons_gnome]
             globs = wayland_globals()   # skip tools whose protocol this compositor lacks
         order.append(_mons_gdk)
         seen = set()

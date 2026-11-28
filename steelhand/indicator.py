@@ -322,6 +322,24 @@ def banner_origin(out_w: int, out_h: int, bw: int, bh: int, pos: str = "top") ->
     return x, y
 
 
+def banner_area(geom, workarea) -> tuple:
+    """X11: the part of a monitor the banner is placed in -- its work area (without the struts of
+    top / bottom panels) when the window manager reports a sane one, else the whole monitor.
+    GNOME Shell on Xorg takes every click on its top bar for itself, even over an override-redirect
+    window stacked above it: a banner drawn there showed a Stop button nobody could press (Ubuntu
+    24.04).  (Wayland layer surfaces already avoid other surfaces' exclusive zones.)"""
+    gx, gy, gw, gh = geom
+    try:
+        wx, wy, ww, wh = (int(v) for v in workarea)
+    except (TypeError, ValueError):
+        return tuple(geom)
+    x0, y0 = max(gx, wx), max(gy, wy)
+    x1, y1 = min(gx + gw, wx + ww), min(gy + gh, wy + wh)
+    if x1 - x0 < gw * 0.5 or y1 - y0 < gh * 0.5:
+        return tuple(geom)                 # nonsense or a work area of another monitor
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
 def union_rect(rects) -> tuple | None:
     rects = [r for r in rects if r and r[2] > 0 and r[3] > 0]
     if not rects:
@@ -404,6 +422,11 @@ class TextEngine:
         self.cairo = cairo
         self.pango = None
         try:
+            # PangoCairo takes a pycairo context only through PyGObject's cairo bridge
+            # (python3-gi-cairo on Debian/Ubuntu, a separate package there): without it every
+            # layout call raises "could not find foreign type Context" -> cairo toy text instead
+            if gi_cairo_problem():
+                raise ImportError("no PyGObject cairo bridge")
             import gi
             gi.require_version("Pango", "1.0")
             gi.require_version("PangoCairo", "1.0")
@@ -1796,6 +1819,9 @@ class GtkOverlay(_GLibLoop):
     name = "x11-overlay"
 
     def __init__(self):
+        why = gi_cairo_problem()
+        if why:   # GTK's "draw" handler gets its cairo context through this bridge: nothing would draw
+            raise Unavailable("PyGObject's cairo bridge is missing (%s; Debian/Ubuntu: python3-gi-cairo)" % why)
         os.environ["GDK_BACKEND"] = "x11"
         try:
             import gi
@@ -1848,6 +1874,16 @@ class GtkOverlay(_GLibLoop):
             out.append((g.x, g.y, g.width, g.height))
         return out
 
+    def _banner_areas(self):
+        out = []
+        for i, m in enumerate(self.mons):
+            try:
+                w = self.disp.get_monitor(i).get_workarea()
+                out.append(banner_area(m, (w.x, w.y, w.width, w.height)))
+            except Exception:  # noqa: BLE001
+                out.append(m)
+        return out
+
     def _rebuild(self):
         self.argb = bool(self.rgba) and self.screen.is_composited()
         self.can_alpha = self.argb
@@ -1855,10 +1891,11 @@ class GtkOverlay(_GLibLoop):
             self.ctl.model.fade_s = FADE_S if self.argb else 0.0
         self._destroy_all()
         self.mons = self._monitors()
+        self.areas = self._banner_areas()
         u = union_rect(self.mons)
-        self.lays = [self.ctl.measure_banner(self.te, m[2]) for m in self.mons]
+        self.lays = [self.ctl.measure_banner(self.te, a[2]) for a in self.areas]
         if u:
-            self.ctl.set_hitboxes([to_norm(hitbox_rect(m, lay, position()), u) for m, lay in zip(self.mons, self.lays)])
+            self.ctl.set_hitboxes([to_norm(hitbox_rect(a, lay, position()), u) for a, lay in zip(self.areas, self.lays)])
         self.ctl.update()
         return False
 
@@ -1871,6 +1908,7 @@ class GtkOverlay(_GLibLoop):
             sx, sy, sw, sh = strip_rect(role, W, H, self._T())
             return x + sx, y + sy, sw, sh
         lay = self.lays[mi]
+        x, y, W, H = self.areas[mi]
         bx, by = banner_origin(W, H, lay["w"], lay["h"], position())
         return x + bx, y + by, lay["w"], lay["h"]
 
@@ -1978,6 +2016,8 @@ class GtkOverlay(_GLibLoop):
         self._keys.clear()
 
     def _raise_all(self):
+        if not self.capture and self.ctl is not None and self._banner_areas() != getattr(self, "areas", None):
+            self._rebuild()            # a panel appeared / moved: the work area changed
         if not self.capture:
             for win in self.wins.values():
                 gw = win.get_window()
@@ -2665,6 +2705,18 @@ def pycairo_problem():
         return "%s: %s" % (type(e).__name__, e)
 
 
+def gi_cairo_problem():
+    """None if PyGObject can hand cairo contexts to GTK / PangoCairo (gi.require_foreign("cairo")),
+    else why.  Debian/Ubuntu ship that bridge separately (python3-gi-cairo); without it the X11
+    overlay cannot draw (seen on Debian 12 Plasma: pycairo installed, bridge missing)."""
+    try:
+        import gi
+        gi.require_foreign("cairo")
+        return None
+    except Exception as e:  # noqa: BLE001
+        return "%s: %s" % (type(e).__name__, e)
+
+
 # --------------------------------------------------------------------------- diagnostics
 def backend_info() -> dict:
     """What the indicator would use here and why (never draws anything)."""
@@ -2703,6 +2755,10 @@ def backend_info() -> dict:
                 import importlib.util
                 probes[name] = {"ok": bool(env.x11_display()) and importlib.util.find_spec("gi") is not None,
                                 "display": env.x11_display()}
+                gerr = gi_cairo_problem()
+                if gerr:
+                    probes[name].update(ok=False, missing=["python3-gi-cairo (PyGObject's cairo bridge)"],
+                                        error="PyGObject's cairo bridge is missing: " + gerr)
             elif name == "notify":
                 import gi
                 gi.require_version("Gio", "2.0")
@@ -2729,6 +2785,10 @@ def backend_info() -> dict:
                                        "+ Stop button) is unavailable; install python3-cairo (Debian/Ubuntu: "
                                        "python3-cairo / python3-gi-cairo, Fedora: python3-cairo, Arch: "
                                        "python-cairo)")
+    elif "x11" in order and probes.get("x11", {}).get("missing"):
+        info["overlay_unavailable"] = ("PyGObject's cairo bridge is NOT installed, so the X11 overlay (glowing "
+                                       "border + Stop button) is unavailable; install python3-gi-cairo "
+                                       "(Debian/Ubuntu)")
     if chosen == "notify" and probes["notify"].get("server") == "gnome-shell":
         info["note"] = ("no overlay possible in this session: GNOME shows a %.0f s notification banner with Stop at "
                         "the start of each control session (the AI waits until it is gone, so it never covers what "

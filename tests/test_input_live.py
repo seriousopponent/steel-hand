@@ -522,6 +522,11 @@ class TestInputLive(unittest.TestCase):
             r["closest_sample_px_to_A"] = round(min(max(abs(e["x"] - ax), abs(e["y"] - ay)) for e in mot), 1)
             r["end_err_px"] = round(max(abs(mot[-1]["x"] - C[0] * self.W), abs(mot[-1]["y"] - C[1] * self.H)), 3)
             r["query"] = dict(self.c._pos_stats)
+            if self.c._query_position(force=True) is None:
+                # e.g. niri 26.04: no ext-image-copy-capture, no D-Bus bridge -- the glide can only
+                # start from the last position we moved to (documented); nothing more to measure
+                RESULTS["real_position"] = r
+                self.skipTest("no real pointer position source here: %s" % r["query"].get("error"))
             # query latency / accuracy against a known position
             lat, err = [], []
             for i in range(40):

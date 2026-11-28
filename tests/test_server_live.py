@@ -202,8 +202,18 @@ class TestServerLive(unittest.TestCase):
         try:
             ctl = ind.Controller(out_fd=fd)
             w, h = self.st["width"], self.st["height"]          # fullscreen harness = the output
-            lay = ctl.measure_banner(ind.TextEngine(), w)
-            nb = ind.to_norm(ind.hitbox_rect((0, 0, w, h), lay, ind.position()), (0, 0, w, h))
+            area = (0, 0, w, h)
+            if os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+                # X11: the banner sits inside the work area (below a top panel's strut)
+                import gi
+                gi.require_version("Gdk", "3.0")
+                from gi.repository import Gdk
+                d = Gdk.Display.open(os.environ["DISPLAY"])
+                if d is not None:
+                    wa = d.get_monitor(0).get_workarea()
+                    area = ind.banner_area(area, (wa.x, wa.y, wa.width, wa.height))
+            lay = ctl.measure_banner(ind.TextEngine(), area[2])
+            nb = ind.to_norm(ind.hitbox_rect(area, lay, ind.position()), (0, 0, w, h))
         finally:
             os.close(fd)
         cx, cy = int((nb[0] + nb[2]) / 2 * self.W), int((nb[1] + nb[3]) / 2 * self.H)
@@ -277,7 +287,7 @@ class TestServerLive(unittest.TestCase):
             lat["key_combo"].append(r["_s"])
         # the indicator IS on screen (direct capture), but never in the server's screenshots
         vis = capture_direct()
-        shown = count_color(vis, ORANGE, (0, 0, self.W, 12))
+        shown = count_color(vis, ORANGE, (0, 0, self.W, 120))   # border + banner (X11: below a top panel)
         RESULTS["latency_s"] = {k: {"median": round(statistics.median(v), 3), "max": round(max(v), 3), "n": len(v)}
                                 for k, v in lat.items()}
         RESULTS["screenshots"] = {"orange_edge_pixels_in_server_shots": dirty,

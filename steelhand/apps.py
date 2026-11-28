@@ -884,8 +884,14 @@ def _x11_collect(c):
     ewmh_list = c.get_window_list(c.root, "_NET_CLIENT_LIST")
     ewmh = ewmh_list is not None
     if ewmh:
-        wins = ewmh_list
+        wins = list(ewmh_list)
         active = (c.get_window_list(c.root, "_NET_ACTIVE_WINDOW") or [0])[0]
+        if active > 1 and active not in wins:
+            # i3 4.25 left a fullscreen client out of _NET_CLIENT_LIST (the list was empty while
+            # that window was _NET_ACTIVE_WINDOW): list_windows said "No windows reported"
+            a = c.attrs(active)
+            if a is not None and a.map_state == _x11.IsViewable and not a.override_redirect:
+                wins.append(active)
     else:  # no EWMH window manager (bare X server / minimal WM): walk the window tree
         wins = []
         for top in c.query_tree(c.root):

@@ -230,9 +230,10 @@ from gi.repository import Gio, GdkPixbuf' 2>&1)"; then
   local oerr
   if ! oerr="$("$PYBIN" -c 'import cairo
 import gi
+gi.require_foreign("cairo")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk' 2>&1)"; then
-    warn "pycairo and/or the GTK 3 typelib are missing for /usr/bin/python3:"
+    warn "pycairo, PyGObject's cairo bridge (python3-gi-cairo) and/or the GTK 3 typelib are missing for /usr/bin/python3:"
     printf '%s\n' "$oerr" | tail -n 3 | sed 's/^/    /' >&2
     warn "the on-screen overlay (glowing border, Stop button) will fall back to a desktop notification, or may not appear at all."
     say "To get the overlay, install:"

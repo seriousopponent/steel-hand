@@ -42,8 +42,10 @@ def main():
     ready = set()
     wins = []
 
+    popup = "--popup" in sys.argv     # X11: override-redirect windows on each monitor's rectangle
     for i, m in enumerate(mons):
-        w = Gtk.Window(title=f"Steel Hand test targets {i + 1}/{len(mons)}")
+        w = Gtk.Window(type=Gtk.WindowType.POPUP) if popup else \
+            Gtk.Window(title=f"Steel Hand test targets {i + 1}/{len(mons)}")
         w.set_decorated(False)
         area = Gtk.DrawingArea()
         area.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.ENTER_NOTIFY_MASK
@@ -81,8 +83,22 @@ def main():
                 if len(ready) == len(mons):
                     GLib.timeout_add(500, check_placement, 0)
             return False
-        w.connect("window-state-event", on_state)
-        w.fullscreen_on_monitor(w.get_screen(), gidx[i])
+        if popup:
+            lx, ly, lw, lh = m["logical"]
+            w.move(lx, ly)
+            w.set_default_size(lw, lh)
+            w.resize(lw, lh)
+
+            def on_map(_w, _e, idx=i):
+                if idx not in ready:
+                    ready.add(idx)
+                    if len(ready) == len(mons):
+                        GLib.timeout_add(500, check_placement, 3)
+                return False
+            w.connect("map-event", on_map)
+        else:
+            w.connect("window-state-event", on_state)
+            w.fullscreen_on_monitor(w.get_screen(), gidx[i])
         w.show_all()
         wins.append(w)
 
@@ -112,7 +128,8 @@ def main():
             if c == "hide":
                 w.hide()
             elif c == "show":
-                w.fullscreen_on_monitor(w.get_screen(), gidx[idx])
+                if not popup:
+                    w.fullscreen_on_monitor(w.get_screen(), gidx[idx])
                 w.show_all()
         out({"t": "ack", "cmd": c})
         return False

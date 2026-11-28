@@ -763,3 +763,74 @@ class TestPlatformAndHelp(unittest.TestCase):
         self.assertIn("sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=uinput", rules)
         self.assertNotIn("steel-hand-uinput.conf", rules)
         self.assertIn("steel-hand.conf", ui.permission_help())
+
+
+class TestX11NewKeyboardLayoutWait(unittest.TestCase):
+    """Debian 12 Plasma X11 with tr,us: a freshly created virtual keyboard had the X server's default
+    "us" keymap for ~0.5 s before KDE gave it tr,us; typing right away turned 'i' into 'ı'."""
+
+    US_TXT = 'xkb_symbols "pc_us_inet(evdev)" { name[Group1]="English (US)"; };'
+    TR_TXT = ('xkb_symbols "pc_tr_us_2_inet(evdev)" { name[Group1]="Turkish"; '
+              'name[Group2]="English (US)"; };')
+
+    def reader(self, device_states):
+        it = iter(device_states)
+        cur = {"t": None}
+
+        def rd(display, device):
+            if device is None:
+                return {"text": self.TR_TXT, "device": "core keyboard"}
+            cur["t"] = next(it, cur["t"])
+            if cur["t"] is None:
+                return {"text": self.TR_TXT, "device": "core keyboard"}   # our device not there
+            return {"text": cur["t"], "device": device}
+        return rd
+
+    def test_waits_until_the_device_has_the_session_layouts(self):
+        clock = Clock()
+        r = km.wait_x11_device_keymap("Steel Hand Virtual Keyboard", clock=clock.now, sleep=clock.sleep,
+                                      reader=self.reader([self.US_TXT] * 4 + [self.TR_TXT]))
+        self.assertTrue(r["settled"])
+        self.assertAlmostEqual(r["waited_s"], 0.2, places=3)
+        self.assertEqual(r["device"][1], ("Turkish", "English (US)"))
+
+    def test_gives_up_after_the_timeout(self):
+        clock = Clock()
+        r = km.wait_x11_device_keymap("Steel Hand Virtual Keyboard", timeout=1.0, clock=clock.now,
+                                      sleep=clock.sleep, reader=self.reader([self.US_TXT] * 1000))
+        self.assertFalse(r["settled"])
+        self.assertGreaterEqual(r["waited_s"], 1.0)
+        self.assertLess(r["waited_s"], 1.2)
+
+    def test_unreadable_keymaps_do_not_wait(self):
+        clock = Clock()
+
+        def bad(display, device):
+            raise km.KeymapSourceError("no X")
+        r = km.wait_x11_device_keymap("x", clock=clock.now, sleep=clock.sleep, reader=bad)
+        self.assertFalse(r["settled"])
+        self.assertEqual(clock.slept, 0.0)
+
+    def test_controller_waits_after_creating_the_keyboard_on_x11(self):
+        c, _clock = make()
+        c._kbd = None
+        calls = []
+        with mock.patch.object(ui, "create_keyboard", return_value=Dev(_clock)), \
+                mock.patch.object(km, "session_type", return_value="x11"), \
+                mock.patch.object(km, "wait_x11_device_keymap",
+                                  side_effect=lambda *a, **k: calls.append(a) or {"settled": True}):
+            c._keyboard()
+            c._keyboard()                     # only once per device
+        self.assertEqual(calls, [(km.VIRTUAL_KEYBOARD_NAME,)])
+        self.assertEqual(c.keyboard_settle, {"settled": True})
+        done(c)
+
+    def test_no_wait_on_wayland(self):
+        c, _clock = make()
+        c._kbd = None
+        with mock.patch.object(ui, "create_keyboard", return_value=Dev(_clock)), \
+                mock.patch.object(km, "session_type", return_value="wayland"), \
+                mock.patch.object(km, "wait_x11_device_keymap") as w:
+            c._keyboard()
+        w.assert_not_called()
+        done(c)

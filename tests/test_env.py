@@ -125,6 +125,43 @@ class X11DisplayProbe(unittest.TestCase):
             self.logind["2"] = {"User": me, "Type": "x11", "Display": ":0", "Remote": "no", "State": "active", **bad}
             self.assertIsNone(env.x11_display(), bad)
 
+    def test_display_manager_server_without_lock_file(self):
+        # Debian 12 Plasma (SDDM): root's Xorg :0 started with -displayfd leaves NO /tmp/.X0-lock;
+        # a stripped-environment start found no session ("DISPLAY=:0 is not an X server of ours").
+        # Without a lock the socket must accept a connection.
+        import socket
+        me = str(os.getuid())
+        sp = os.path.join(self.sock, "X0")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sp)
+        srv.listen(1)
+        self.addCleanup(srv.close)
+        self.foreign.add(sp)
+        self.logind = {"1": {"User": me, "Type": "x11", "Display": ":0", "Remote": "no", "State": "active"}}
+        self.assertEqual(env.x11_display(), ":0")
+        self.logind["1"]["User"] = "975"                  # still never another user's session
+        self.assertIsNone(env.x11_display())
+        self.logind["1"]["User"] = me
+        srv.close()                                       # socket file left behind, server gone
+        self.assertIsNone(env.x11_display())
+
+    def test_own_server_without_lock_file(self):
+        # Ubuntu 24.04 GNOME on Xorg: GDM starts Xorg as the user with -displayfd and no
+        # /tmp/.X0-lock; every source was rejected ("DISPLAY=:0 is not an X server of ours")
+        import subprocess
+        ours = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                env=dict(os.environ, XDG_RUNTIME_DIR=self.rt))
+        self.addCleanup(lambda: (ours.kill(), ours.wait()))
+        sp = os.path.join(self.sock, "X0")
+        open(sp, "w").close()
+        peer = {"pid": ours.pid}
+        with mock.patch.object(env, "_socket_peer", side_effect=lambda path, uid: peer["pid"] if path == sp else None):
+            self.assertEqual(env.x11_display(), ":0")
+            peer["pid"] = self.outer.pid               # a server of ours in ANOTHER session: no
+            self.assertIsNone(env.x11_display())
+            peer["pid"] = None                         # nobody listening (stale socket)
+            self.assertIsNone(env.x11_display())
+
     def test_display_manager_server_stale_lock_is_skipped(self):
         import subprocess
         dead = subprocess.Popen([sys.executable, "-c", "pass"])
@@ -390,9 +427,25 @@ class MonitorParsing(unittest.TestCase):
                     mock.patch.object(env, "_run", side_effect=run), \
                     mock.patch.object(env, "which", side_effect=lambda n: "/bin/" + n), \
                     mock.patch.object(env, "_mons_gnome", return_value=[]), \
+                    mock.patch.object(env, "_mons_xdg_output", return_value=[]), \
                     mock.patch.object(env, "_mons_gdk", return_value=gdk):
                 self.assertEqual(env.monitors(), gdk)
             self.assertEqual(sorted(set(ran)), sorted(want), (desk, globs))   # None: unknown -> all tried
+
+    def test_unknown_wayland_desktop_uses_xdg_output_before_gdk(self):
+        # river 0.3 (no XDG_CURRENT_DESKTOP, no wlr-randr): GDK named all three heads "Unknown"
+        xdg = [env._mon("Virtual-%d" % (i + 1), 1920 * i, 0, 1920, 1080, 1, i == 0, "xdg-output") for i in range(3)]
+        gdk = [env._mon("Unknown", 1920 * i, 0, 1920, 1080, 1, i == 0, "gdk") for i in range(3)]
+        with clean_env(XDG_SESSION_TYPE="wayland"), \
+                mock.patch.object(env, "wayland_globals", return_value=["wl_compositor", "wl_output",
+                                                                         "zxdg_output_manager_v1"]), \
+                mock.patch.object(env, "which", return_value=None), \
+                mock.patch.object(env, "_mons_xdg_output", return_value=xdg), \
+                mock.patch.object(env, "_mons_gdk", return_value=gdk):
+            self.assertEqual([m["name"] for m in env.monitors()], ["Virtual-1", "Virtual-2", "Virtual-3"])
+        mons = [dict(m) for m in gdk] + [env._mon("DELL", 0, 1080, 10, 10, 1, False, "gdk")]
+        env._unique_names(mons)
+        self.assertEqual([m["name"] for m in mons], ["Unknown-1", "Unknown-2", "Unknown-3", "DELL"])
 
     def test_a_tool_that_timed_out_is_not_run_again_in_another_form(self):
         calls = []
@@ -425,7 +478,8 @@ class MonitorParsing(unittest.TestCase):
 
     def test_monitors_never_raises_and_falls_through(self):
         with clean_env(XDG_SESSION_TYPE="wayland", XDG_CURRENT_DESKTOP="GNOME"), \
-                mock.patch.object(env, "wayland_globals", return_value=None):
+                mock.patch.object(env, "wayland_globals", return_value=None), \
+                mock.patch.object(env, "_mons_xdg_output", return_value=[]):
             with mock.patch.object(env, "which", return_value=None), \
                     mock.patch.object(env, "_mons_gnome", return_value=[]), \
                     mock.patch.object(env, "_mons_gdk", return_value=[]):
@@ -725,6 +779,29 @@ class SessionEnvRecovery(unittest.TestCase):
         self.assertTrue(any(r.startswith("user manager session 2 process") for r in info["rejected"]),
                         info["rejected"])
 
+    def test_session_source_finds_plasma_under_an_old_user_manager(self):
+        # Debian 12 Plasma 5.27 Wayland (systemd 252): no Class=manager session exists; the login
+        # session holds only startplasma-wayland (no display), kwin_wayland / plasmashell run under
+        # `systemd --user`, whose audit session (15) is not a logind session.  The session source
+        # found nothing ("no live graphical session").
+        self.listen(os.path.join(self.rt, "wayland-0"))
+        self.own_session(10)
+        self.user_display = "14"
+        self.user_sessions = ["16", "14"]
+        self.sessions["14"] = {"Id": "14", "User": str(self.UID), "Type": "wayland", "Class": "user",
+                               "Desktop": "KDE"}
+        self.sessions["16"] = {"Id": "16", "User": str(self.UID), "Type": "tty", "Class": "user"}
+        kde = self.session_env(XDG_CURRENT_DESKTOP="KDE", XDG_SESSION_DESKTOP="KDE")
+        self.process(9908, dict(kde, WAYLAND_DISPLAY=None), sessionid=14, name="startplasma-way")
+        self.process(9891, {"HOME": "/home/u"}, sessionid=15, name="systemd")
+        with open(os.path.join(self.proc, "9891", "cmdline"), "wb") as f:
+            f.write(b"/lib/systemd/systemd\0--user\0")
+        self.process(10063, kde, sessionid=15, name="plasmashell")
+        self.process(10070, kde, sessionid=15, name="kded5")
+        info, e, facts = self.recover(dict(self.stripped, STEELHAND_ENV_SOURCES="session"))
+        self.assertEqual((facts["session_type"], facts["desktop"], e["WAYLAND_DISPLAY"]), ("wayland", "kde", "wayland-0"))
+        self.assertIn("user manager session 15 process pid 10063 (plasmashell, 2 alike)", info["source"])
+
     def test_loginctl_source_takes_the_desktop_from_the_compositor(self):
         self.listen(os.path.join(self.rt, "wayland-0"))      # served by this process: SO_PEERCRED -> us
         self.gnome_like_sessions()
@@ -736,6 +813,71 @@ class SessionEnvRecovery(unittest.TestCase):
         self.assertEqual(info["recovered"]["XDG_CURRENT_DESKTOP"],
                          "compositor pid %d (gnome-shell) of wayland-0" % os.getpid())
         self.assertNotIn("SECRET", e)
+
+    def test_compositor_started_on_a_vt_after_an_ssh_login(self):
+        # Arch, river 0.3 started from tty1 (libseat made session 22 Type=wayland); logind's user
+        # Display was 21, the user's earlier ssh login: "no graphical login session" -- the session
+        # and loginctl sources found nothing
+        self.listen(os.path.join(self.rt, "wayland-1"))
+        self.own_session(23)
+        self.user_display = "21"
+        self.user_sessions = ["22", "21", "20"]
+        self.sessions["20"] = {"Id": "20", "User": str(self.UID), "Type": "unspecified", "Class": "manager"}
+        self.sessions["21"] = {"Id": "21", "User": str(self.UID), "Type": "tty", "Class": "user", "Remote": "yes",
+                               "State": "online"}
+        self.sessions["22"] = {"Id": "22", "User": str(self.UID), "Type": "wayland", "Class": "user", "Remote": "no",
+                               "Active": "yes", "State": "active"}
+        self.sessions["23"] = {"Id": "23", "User": str(self.UID), "Type": "tty", "Class": "user", "Remote": "yes"}
+        self.process(8975, self.session_env(WAYLAND_DISPLAY="wayland-1", XDG_CURRENT_DESKTOP="river",
+                                            XDG_SESSION_DESKTOP=None), sessionid=22, name="rivertile")
+        info, e, facts = self.recover(dict(self.stripped, STEELHAND_ENV_SOURCES="session"))
+        self.assertEqual(e.get("WAYLAND_DISPLAY"), "wayland-1", info)
+        self.assertEqual(info["login_session"], "the user's local graphical session 22")
+        self.assertIn("login session 22 process pid 8975 (rivertile", info["source"])
+        info, e, facts = self.recover(dict(self.stripped, STEELHAND_ENV_SOURCES="loginctl"))
+        self.assertEqual((e.get("WAYLAND_DISPLAY"), e.get("XDG_SESSION_TYPE")), ("wayland-1", "wayland"), info)
+
+    def test_startx_from_a_console_login(self):
+        # Arch, `startx ~/.xinitrc` (i3) on tty1: logind session 29 stays Type=tty, Display unset;
+        # the doctor warned "no live graphical session" (screenshots worked only via the later probe)
+        import subprocess
+        self.own_session(30)
+        self.user_display = "21"
+        self.user_sessions = ["29", "21"]
+        self.sessions["21"] = {"Id": "21", "User": str(self.UID), "Type": "tty", "Remote": "yes", "State": "online"}
+        self.sessions["29"] = {"Id": "29", "User": str(self.UID), "Type": "tty", "Seat": "seat0", "Remote": "no",
+                               "Active": "yes", "State": "active"}
+        ours = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                env=dict(os.environ, XDG_RUNTIME_DIR=self.rt))
+        self.addCleanup(lambda: (ours.kill(), ours.wait()))
+        open(os.path.join(self.x11, "X0"), "w").close()
+        with open(os.path.join(self.tmp, ".X0-lock"), "w") as f:
+            f.write("%10d\n" % ours.pid)
+        self.process(11060, {"DISPLAY": ":0", "XDG_RUNTIME_DIR": self.rt, "XDG_SESSION_TYPE": "tty",
+                             "PATH": "/bin"}, sessionid=29, name="i3")
+        info, e, facts = self.recover(dict(self.stripped, STEELHAND_ENV_SOURCES="session"))
+        self.assertEqual((e.get("DISPLAY"), facts["session_type"]), (":0", "x11"), info)
+        self.assertIn("active seat session 29", info["login_session"])
+        info, e, facts = self.recover(dict(self.stripped, STEELHAND_ENV_SOURCES="loginctl"))
+        self.assertEqual((e.get("DISPLAY"), e.get("XDG_SESSION_TYPE")), (":0", "x11"), info)
+
+    def test_loginctl_source_takes_the_desktop_from_our_x_server(self):
+        # Ubuntu 24.04 GNOME on Xorg (GDM autologin): logind has Type=x11 but no Desktop; GDM's
+        # rootless Xorg (ours, no lock file) carries XDG_CURRENT_DESKTOP=ubuntu:GNOME
+        self.own_session(5)
+        self.user_display = "1"
+        self.user_sessions = ["1"]
+        self.sessions["1"] = {"Id": "1", "User": str(self.UID), "Type": "x11", "Class": "user", "Display": ":0"}
+        xs = self.listen(os.path.join(self.x11, "X0"))         # served by this process: SO_PEERCRED -> us
+        self.process(os.getpid(), {"XDG_CURRENT_DESKTOP": "ubuntu:GNOME", "XDG_SESSION_DESKTOP": "ubuntu",
+                                   "XDG_RUNTIME_DIR": self.rt, "SECRET": "x"}, name="Xorg")
+        with mock.patch.object(env, "_proc_env_var", side_effect=lambda pid, k: self.rt):   # real /proc
+            info, e, facts = self.recover(dict(self.stripped, STEELHAND_ENV_SOURCES="loginctl"))
+        self.assertEqual(e.get("DISPLAY"), ":0", info)
+        self.assertEqual((facts["session_type"], facts["desktop"]), ("x11", "gnome"))
+        self.assertEqual(info["recovered"]["XDG_CURRENT_DESKTOP"], "X server pid %d (Xorg) of :0" % os.getpid())
+        self.assertNotIn("SECRET", e)
+        self.assertTrue(xs)
 
     def test_socket_only_without_logind(self):
         self.listen(os.path.join(self.rt, "wayland-0"))

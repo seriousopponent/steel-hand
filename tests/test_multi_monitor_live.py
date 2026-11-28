@@ -53,9 +53,12 @@ def _skip():
 
 
 class Targets:
+    popup = False          # X11 tiling WMs (i3) put every new window on the focused output
+
     def __init__(self):
         self.p = subprocess.Popen([sys.executable, os.path.join(ROOT, "tests", "multi_monitor_targets.py"),
-                                   "--max-seconds", "400"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   "--max-seconds", "400"] + (["--popup"] if Targets.popup else []),
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, text=True, start_new_session=True)
         self.q: queue.Queue = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
@@ -64,6 +67,12 @@ class Targets:
             self.close()
             raise unittest.SkipTest("target windows did not become fullscreen on every monitor")
         self.mons = m["monitors"]
+        if m.get("placed") != list(range(len(self.mons))) and not Targets.popup \
+                and os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            self.close()
+            Targets.popup = True
+            self.__init__()
+            return
         if m.get("placed") != list(range(len(self.mons))):
             self.close()
             raise unittest.SkipTest("the compositor did not put a target window on every monitor "

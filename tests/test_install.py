@@ -357,6 +357,19 @@ class TestInstall(InstallBase):
         self.assertIn("python3-cairo", r.stdout)
         self.assertTrue(os.access(self.launcher, os.X_OK))
 
+    def test_missing_gi_cairo_bridge_is_a_warning(self):
+        # Debian 12 Plasma live: python3-cairo installed but python3-gi-cairo not -> the X11 overlay
+        # could not draw; the installer said nothing
+        block = os.path.join(self.tmp, "blockgicairo")
+        os.makedirs(block)
+        with open(os.path.join(block, "sitecustomize.py"), "w") as f:
+            f.write('import sys\nsys.modules["gi._gi_cairo"] = None\n')
+        r = self.install("--only", "codex", env=self.env(PYTHONPATH=block))
+        self.assertEqual(0, r.returncode)
+        self.assertIn("python3-gi-cairo", r.stderr)
+        self.assertIn("python3-gi-cairo", r.stdout)
+        self.assertTrue(os.access(self.launcher, os.X_OK))
+
     def test_cairo_present_no_overlay_warning(self):
         try:
             subprocess.run(["/usr/bin/python3", "-c", "import cairo, gi; gi.require_version('Gtk','3.0'); "

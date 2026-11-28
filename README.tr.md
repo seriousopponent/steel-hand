@@ -134,10 +134,10 @@ bulunduğu, ancak o tür gerçek bir masaüstünde henüz çalıştırılmadığ
 |---|---|---|---|---|
 | COSMIC (Wayland), Pop!_OS 24.04 | uinput | portal, cosmic-screenshot, grim | liste ve odak | doğrulandı (canlı) |
 | X11, iç içe Xwayland sunucusunda denendi | XTEST | yerel Xlib | liste (EWMH / XQueryTree) | iç içe X sunucusunda doğrulandı: yerel ekran görüntüsü, pencere listesi, pano, XTEST girdisi |
-| GNOME (Wayland) | uinput | portal, gnome-screenshot, gnome-shell | isteğe bağlı GNOME Shell eklentisiyle liste ve odak (`./install.sh --gnome-extension`); eklenti yoksa yok | tam bir Fedora 45 oturumunda doğrulandı (GNOME Shell / Mutter 51, penceresiz sanal makine): GNOME'un bir kerelik "Allow apps to take screenshots" penceresi onaylandıktan sonra portal ekran görüntüsü (yanıtlanana kadar ilk çağrı 30 sn sonra zaman aşımına uğrar), 0,5 ekran görüntüsü pikseli içinde imleç, tıklama, kaydırma, sürükleme, tr ve us+de düzenleriyle yazma (etkin düzen GNOME giriş kaynaklarından), pano, çalışan Stop eylemli bildirim, acil durdurma; eklentiyle: pencere listesi, odaklama (simge durumundan da çıkarır) ve 1 ile 3 monitörde gerçek imleç konumu; ayrıca COSMIC içinde iç içe çalışan gnome-shell 46 üzerinde |
-| KDE Plasma (Wayland) | uinput | portal, spectacle, grim | KWin betikleri üzerinden liste ve odak (hiçbir şey kurulmaz; her betik kullanımdan sonra kaldırılır) | tam bir Fedora 45 oturumunda doğrulandı (Plasma / KWin 6.8.1, sanal makine): portal ve spectacle ekran görüntüleri, 0,5 piksel içinde imleç, tr+us yazma (etkin düzen KDE D-Bus'tan), data-control ile pano, Stop düğmeli ekran göstergesi (insan tıklaması yazmayı 17 ms'de durdurdu), PyQt6 test penceresi, pencere listesi, sorguyla ve kimlikle odaklama (simge durumundan da çıkarır), 1 ve 3 monitörde 0,7 piksel içinde gerçek imleç konumu; betik yolunun Plasma 5.27 biçimi kaynak koddan yazıldı, çalıştırılmadı; ayrıca iç içe çalışan KWin 5.27 üzerinde |
-| wlroots: sway, Hyprland, river, labwc, Wayfire, niri | uinput | grim, portal | liste (`ext_foreign_toplevel_list_v1` veya wlr foreign-toplevel); odak wlr foreign-toplevel `activate` ile (önce simge durumundan çıkarır) | her şey (ekran görüntüsü, 1 ve 1,5 ölçekte girdi, us/tr/de düzenleriyle yazma, pano, pencere listesi ve odak, ekran göstergesi ve Stop düğmesi) iç içe çalışan gerçek sway, labwc ve Wayfire 0.8 üzerinde doğrulandı (Ubuntu noble paketleri); iki çıkışlı düzenler dahil (yan yana, üst üste, 1 ve 1,5 ölçek, döndürülmüş, negatif ve kaydırılmış başlangıç noktası); ayrıca sanal makinede tam oturumlarda doğrulandı: Sway 1.12 (Fedora, üç monitör) ve labwc 0.20; Miriway üzerinde LXQt (ekran görüntüsü yerleşik `ext-image-copy-capture` yoluyla, grim gerekmez); river 0.5 yalnızca kısmen (doctor, ekran görüntüsü, oturum çökmeden önce 15 pencere testinden 10'u); niri sanal makinede çıkış göstermedi; Hyprland yalnızca mock testli |
-| Gerçek X11 masaüstleri (GNOME, KDE, Xfce, Cinnamon, MATE, LXQt, i3, ...) | uinput veya XTEST yedeği | yerel Xlib, import, scrot, maim, xfce4-screenshooter, portal | liste ve odak (EWMH) | LightDM'li Fedora 45 Xfce 4.20 / Xorg 21.1 üzerinde doğrulandı (sanal makine): yerel ekran görüntüsü, uinput ve XTEST ile imleç ve yazma (tr+us), pencere listesi ve kimlikle odaklama, 1,6 MB'a kadar pano, Stop düğmeli ekran göstergesi, soyulmuş ortamdan başlatma; aynısı MATE ve Cinnamon'da (Fedora 45, Türkçe düzen, üç monitör, Stop); diğer X11 masaüstleri ve pencere yöneticileri çalıştırılmadı |
+| GNOME (Wayland) | uinput | portal, gnome-screenshot, gnome-shell | isteğe bağlı GNOME Shell eklentisiyle liste ve odak (`./install.sh --gnome-extension`); eklenti yoksa yok | tam bir Fedora 45 oturumunda doğrulandı (GNOME Shell / Mutter 51, penceresiz sanal makine): GNOME'un bir kerelik "Allow apps to take screenshots" penceresi onaylandıktan sonra portal ekran görüntüsü (yanıtlanana kadar ilk çağrı 30 sn sonra zaman aşımına uğrar), 0,5 ekran görüntüsü pikseli içinde imleç, tıklama, kaydırma, sürükleme, tr ve us+de düzenleriyle yazma (etkin düzen GNOME giriş kaynaklarından), pano, çalışan Stop eylemli bildirim, acil durdurma; eklentiyle: pencere listesi, odaklama (simge durumundan da çıkarır) ve 1 ile 3 monitörde gerçek imleç konumu; ayrıca eklentiyle tam bir GNOME 46 oturumunda (Ubuntu 24.04), üç monitör; eklenti 46 ve 51'de çalıştırıldı, 47-50 bildirildi ama çalıştırılmadı |
+| KDE Plasma (Wayland) | uinput | portal, spectacle, grim | KWin betikleri üzerinden liste ve odak (hiçbir şey kurulmaz; her betik kullanımdan sonra kaldırılır) | tam bir Fedora 45 oturumunda doğrulandı (Plasma / KWin 6.8.1, sanal makine): portal ve spectacle ekran görüntüleri, 0,5 piksel içinde imleç, tr+us yazma (etkin düzen KDE D-Bus'tan), data-control ile pano, Stop düğmeli ekran göstergesi (insan tıklaması yazmayı 17 ms'de durdurdu), PyQt6 test penceresi, pencere listesi, sorguyla ve kimlikle odaklama (simge durumundan da çıkarır), 1 ve 3 monitörde 0,7 piksel içinde gerçek imleç konumu; aynısı tam Wayland oturumu olarak Plasma 5.27.5'te (Debian 12); orada Stop'a tıklamak etkin pencereden klavye odağını alır; ayrıca iç içe çalışan KWin 5.27 üzerinde |
+| wlroots: sway, Hyprland, river, labwc, Wayfire, niri | uinput | grim, portal | liste (`ext_foreign_toplevel_list_v1` veya wlr foreign-toplevel); odak wlr foreign-toplevel `activate` ile (önce simge durumundan çıkarır) | her şey (ekran görüntüsü, 1 ve 1,5 ölçekte girdi, us/tr/de düzenleriyle yazma, pano, pencere listesi ve odak, ekran göstergesi ve Stop düğmesi) iç içe çalışan gerçek sway, labwc ve Wayfire 0.8 üzerinde doğrulandı (Ubuntu noble paketleri); iki çıkışlı düzenler dahil (yan yana, üst üste, 1 ve 1,5 ölçek, döndürülmüş, negatif ve kaydırılmış başlangıç noktası); ayrıca sanal makinede tam oturumlarda doğrulandı: Sway 1.12 (Fedora, üç monitör) ve labwc 0.20; Miriway üzerinde LXQt (ekran görüntüsü yerleşik `ext-image-copy-capture` yoluyla, grim gerekmez); Arch üzerinde Hyprland 0.57 (üç monitör, gerçek imleç konumu), niri 26.04 (üç monitör; GPU render düğümü ister; gerçek imleç konumu yok) ve river-classic 0.3.18 (tek monitör; river her kalibrasyon penceresini odaktaki çıkışta açtığı için birden çok monitör reddedilir); river 0.5 ayrı bir pencere yöneticisi programı ister, yalnızca doctor ve ekran görüntüsü çalıştırıldı |
+| Gerçek X11 masaüstleri (GNOME, KDE, Xfce, Cinnamon, MATE, LXQt, i3, ...) | uinput veya XTEST yedeği | yerel Xlib, import, scrot, maim, xfce4-screenshooter, portal | liste ve odak (EWMH) | LightDM'li Fedora 45 Xfce 4.20 / Xorg 21.1 üzerinde doğrulandı (sanal makine): yerel ekran görüntüsü, uinput ve XTEST ile imleç ve yazma (tr+us), pencere listesi ve kimlikle odaklama, 1,6 MB'a kadar pano, Stop düğmeli ekran göstergesi, soyulmuş ortamdan başlatma; aynısı MATE ve Cinnamon'da (Fedora 45, Türkçe düzen, üç monitör, Stop); X11 üzerinde Plasma 5.27.5 (Debian 12), Xorg üzerinde GNOME 46 (Ubuntu 24.04), startx ile i3 4.25 ve Openbox 3.6; her biri üç monitör ve Stop ile; diğer X11 masaüstleri ve pencere yöneticileri çalıştırılmadı |
 
 Wayland üzerinde GNOME'a özgü durumlar: gösterge kaplama yerine bildirimdir. Mutter normal
 uygulamalara pencere listesi, odaklama çağrısı ve imleç konumu vermez (`org.gnome.Shell.Introspect` ve
@@ -149,7 +149,7 @@ bildirilmiştir, yalnızca 51'de çalıştırılmıştır. Eklenti yokken işare
 götürdüğü konumdan başlar (bu arada fareyi oynattıysanız ilk adım o noktaya geri sıçrar).
 
 Gerçek imleç konumunun okunması: X11'de `XQueryPointer`; Wayland'da birleştirici sunuyorsa bir
-`ext-image-copy-capture-v1` imleç oturumu (COSMIC, yeni wlroots, niri); KDE'de KWin betikleriyle, GNOME'da isteğe bağlı eklentiyle okunur. `STEELHAND_POINTER_QUERY=0`
+`ext-image-copy-capture-v1` imleç oturumu (COSMIC, yeni wlroots, Hyprland); KDE'de KWin betikleriyle, GNOME'da isteğe bağlı eklentiyle okunur. `STEELHAND_POINTER_QUERY=0`
 bu sorguyu kapatır.
 
 Flatpak ve Snap sandbox'ları algılanır ama özel olarak desteklenmez. Neyin çalışıp neyin çalışmadığını bildirin.
@@ -469,7 +469,7 @@ denetler ve `RESULT: OK` ya da `PROBLEMS FOUND` yazar:
 - Çoklu monitör kullanımı gerçek donanımda tek bir COSMIC iki monitörlü kurulumda, sanal makinelerde
   ise üç monitörle GNOME, KDE Plasma ve Xfce/Xorg üzerinde doğrulanmıştır (Çoklu monitör kalibrasyonu
   bölümüne bakın); başka gerçek çok monitörlü donanım denenmemiştir. COSMIC'te bir uygulama işaretçiyi gizlediğinde iniş denetimi imleci okuyamaz ve çok
-  monitörlü düzende işaretçi eylemleri reddedilir. Hyprland yalnızca mock testlidir; river ve niri tam olarak çalıştırılamamıştır (tabloya bakın). Qt
+  monitörlü düzende işaretçi eylemleri reddedilir. niri 26.04 imleci okumanın bir yolunu sunmaz; orada hareket yapay zekânın son götürdüğü konumdan başlar. Qt
   yalnızca bir PyQt6 test penceresiyle denenmiştir (COSMIC'te yerel Wayland ve iç içe X sunucusunda
   xcb, `tests/test_qt_live.py`); büyük bir Qt/KDE uygulaması denenmemiştir.
 - Canlı bir COSMIC / Pop!_OS oturumunda; onun içinde iç içe çalışan gerçek sway, labwc, KWin 5.27,
@@ -477,9 +477,9 @@ denetler ve `RESULT: OK` ya da `PROBLEMS FOUND` yazar:
   `tests/test_nested_input_live.py`); X11 için de iç içe bir Xwayland sunucusunda doğrulanmıştır
   (tabloya bakın). Tam masaüstü oturumları Fedora 45 canlı imajlarıyla penceresiz sanal makinelerde çalıştırılmıştır:
   GNOME 51, Plasma 6.8.1, Xorg üzerinde Xfce 4.20, MATE ve Cinnamon, Sway 1.12, labwc 0.20 ve Miriway
-  üzerinde LXQt (tabloya bakın). Çalıştırılmayanlar: gerçek GNOME, KDE ya da X11 donanımı, oralarda
-  1,5'in üstündeki ölçekler, X11 üzerinde Plasma, Xorg üzerinde GNOME, tam oturum olarak Plasma 5.27 ve
-  diğer X11 pencere yöneticileri. İç içe gerçek girdi paketinin tamamı (sway, labwc, Wayfire, KWin, gnome-shell,
+  üzerinde LXQt (tabloya bakın). Ayrıca çalıştırılanlar: X11 ve Wayland'da Plasma 5.27.5
+  (Debian 12), Xorg ve Wayland'da GNOME 46 (Ubuntu 24.04), Hyprland, niri, river-classic, i3 ve Openbox
+  (Arch). Çalıştırılmayanlar: gerçek GNOME, KDE ya da X11 donanımı, GNOME ve KDE'de 1,25 ve 2,0 ölçek, GNOME 43 ve GNOME 47-50. İç içe gerçek girdi paketinin tamamı (sway, labwc, Wayfire, KWin, gnome-shell,
   Mutter, Weston; 374 test, iç içe oturumda ekran görüntüsü arka ucu olmadığı için 25 test daha atlanır)
   en son güncel kodla, ana masaüstü boştayken geçmiştir; ana masaüstü kullanılırken çalıştırılamaz.
 - İstemciler: Claude Code'dan ve Claude Desktop'ın içinden uçtan uca kullanılmıştır (ekran görüntüsü,
@@ -504,6 +504,15 @@ denetler ve `RESULT: OK` ya da `PROBLEMS FOUND` yazar:
   olayla başlar. Böylece adım kesirleri X11'de GTK3'e tam ulaşır; GTK4 ve Qt, miktar artı o 1/120'yi
   alır. Yerel Wayland'da GTK3 yalnızca tam adım alır (birleştirici birikimli toplamı yuvarlar). Sonuç
   metni gerçekte ne gönderildiğini söyler.
+- Masaüstü ortamı olmayan X11'de (startx ile i3, Openbox) sanal klavye X sunucusunun varsayılan
+  düzenini alır (`setxkbmap` yalnızca var olan aygıtları değiştirir; `localectl set-x11-keymap`
+  kullanın). Başka düzenlerdeki metin yine pano üzerinden yazılır, ama böyle bir karakter içeren tuş
+  birleşimi reddedilir. river'da etkin düzen okunamaz; sonuç aynıdır.
+- X11 kaplaması Debian ve Ubuntu'da `python3-gi-cairo` ister; yoksa gösterge Stop'lu bildirime düşer,
+  doctor ve kurucu bunu bildirir.
+- Plasma 5.27 X11'de otomatik kalibrasyon, monitörler eklendikten hemen sonra iki kez başarısız oldu,
+  sonra üç kez geçti; nedeni bilinmiyor. Başarısız kalibrasyon işaretçi eylemlerini reddeder, asla
+  yanlış yere tıklamaz.
 - Flatpak ve Snap sandbox'ları algılanır ama özel olarak desteklenmez.
 - Ekran görüntüleri tüm masaüstünü kapsar; pencere başına yakalama yoktur. Kill switch devredeyken de
   ekran görüntüsü ve zoom çalışır.

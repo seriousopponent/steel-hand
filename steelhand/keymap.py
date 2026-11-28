@@ -406,6 +406,20 @@ def parse_hyprctl_devices(text: str, device_name: str = VIRTUAL_KEYBOARD_NAME) -
             "device": k.get("name")}
 
 
+def parse_niri_layouts(text: str) -> dict | None:
+    """niri msg --json keyboard-layouts -> {"names": [...], "index": int|None}.  niri's layouts are
+    global (not per device)."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("names"), list):
+        return None
+    idx = data.get("current_idx")
+    return {"names": [str(n) for n in data["names"]],
+            "index": idx if isinstance(idx, int) and not isinstance(idx, bool) else None}
+
+
 def parse_localectl(text: str) -> RMLVO | None:
     f = {}
     for line in text.splitlines():
@@ -514,6 +528,8 @@ def desktop() -> str:
         return "hyprland"
     if os.environ.get("SWAYSOCK"):
         return "sway"
+    if os.environ.get("NIRI_SOCKET"):
+        return "niri"
     toks = re.split(r"[:;]", (os.environ.get("XDG_CURRENT_DESKTOP", "") + ":"
                               + os.environ.get("XDG_SESSION_DESKTOP", "")).lower())
     for t in toks:
@@ -527,6 +543,8 @@ def desktop() -> str:
             return "sway"
         if t == "hyprland":
             return "hyprland"
+        if t == "niri":
+            return "niri"
     return "unknown"
 
 
@@ -933,6 +951,40 @@ def x11_keymap(display: str | None = None, device_name: str | None = None) -> di
         x.XSync(dpy, 0)
         x.XSetErrorHandler(old)
         x.XCloseDisplay(dpy)
+
+
+def _x11_layout_signature(text: str) -> tuple:
+    """What decides which character a key gives: the symbols line and the group names."""
+    sym = re.findall(r'xkb_symbols\s+"([^"]*)"', text or "")
+    names = re.findall(r'name\[(?:Group|group)\d\]\s*=\s*"([^"]*)"', text or "")
+    return (tuple(sym), tuple(names))
+
+
+def wait_x11_device_keymap(device_name: str, display: str | None = None, timeout: float = 1.5,
+                           poll: float = 0.05, clock=time.monotonic, sleep=time.sleep,
+                           reader=None) -> dict:
+    """A keyboard that just appeared on X11 starts with the X server's default keymap; desktops
+    (KDE's keyboard daemon, GNOME / Xfce settings daemons) give it the session's layouts a moment
+    later.  Typing in between used the wrong layout (Debian 12 Plasma X11, tr,us: a new device
+    was "us" for ~0.5 s, then "tr,us"; an 'i' came out as the Turkish dotless 'ı').
+    Wait (bounded) until our device's layouts equal the core keyboard's.
+    -> {"settled": bool, "waited_s", "device": signature, "core": signature}.  Never raises."""
+    rd = reader or x11_keymap
+    t0 = clock()
+    dev = core = None
+    while True:
+        try:
+            core = _x11_layout_signature(rd(display, None)["text"])
+            d = rd(display, device_name)
+            dev = _x11_layout_signature(d["text"]) if d.get("device") == device_name else None
+        except Exception:  # noqa: BLE001 - no X keymap access: nothing to wait for
+            return {"settled": False, "waited_s": round(clock() - t0, 3), "device": dev, "core": core,
+                    "error": "cannot read the X keymaps"}
+        if dev is not None and dev == core:
+            return {"settled": True, "waited_s": round(clock() - t0, 3), "device": dev, "core": core}
+        if clock() - t0 >= timeout:
+            return {"settled": False, "waited_s": round(clock() - t0, 3), "device": dev, "core": core}
+        sleep(poll)
 
 
 _libc_h = None
@@ -1405,6 +1457,14 @@ def active_group(layouts: list[str], device_name: str = VIRTUAL_KEYBOARD_NAME,
             i = _match_layout_index(layouts, info["active"])
             if i is not None:
                 return i, "hyprctl active_keymap"
+    if de == "niri" or os.environ.get("NIRI_SOCKET"):
+        # niri 26.04 sends no wl_keyboard.modifiers group to a client without focus: ask its IPC
+        t = _run(["niri", "msg", "--json", "keyboard-layouts"])
+        info = parse_niri_layouts(t) if t else None
+        if info and info["index"] is not None:
+            if info["names"] == layouts:
+                return info["index"], "niri msg keyboard-layouts"
+            notes.append(f"niri layouts {info['names']} differ from the keymap {layouts}")
     if de == "kde":
         t = _run(["gdbus", "call", "--session", "--dest", "org.kde.keyboard", "--object-path",
                   "/Layouts", "--method", "org.kde.KeyboardLayouts.getLayout"])

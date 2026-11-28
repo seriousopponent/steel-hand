@@ -465,6 +465,7 @@ class InputController:
         self._backend: str | None = None
         self._backend_why = ""
         self._keymaps: _km.KeymapProvider | None = None
+        self.keyboard_settle: dict | None = None    # X11: wait for the new keyboard's layouts
         self._keys_down: list[int] = []
         self._held_names: dict[str, int] = {}
         self._buttons_down: set[int] = set()
@@ -898,6 +899,11 @@ class InputController:
                     self._kbd = _ui.create_keyboard(settle=_CREATE_SETTLE)
                 except OSError as e:
                     raise InputError(f"cannot create virtual keyboard: {e.strerror or e}") from e
+                if _km.session_type() == "x11":
+                    # the new X device starts with the server's default keymap until the desktop
+                    # applies the session layouts to it: type only once it has them
+                    self.keyboard_settle = _km.wait_x11_device_keymap(_km.VIRTUAL_KEYBOARD_NAME,
+                                                                      sleep=self._raw_sleep)
                 if self._keymaps is not None:
                     # per-device keymaps (X11 slave devices, sway/Hyprland): re-read now
                     self._keymaps.invalidate()

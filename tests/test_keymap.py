@@ -401,6 +401,26 @@ class TestGroups(unittest.TestCase):
                 mock.patch.object(km, "_run", return_value=None):
             self.assertEqual(km.active_group(lay), (None, ""))     # COSMIC: not exposed
 
+    def test_active_group_niri(self):
+        # niri 26.04 (Arch, tr,us): no source knew the active layout, so only the characters common
+        # to both layouts were typed directly ('i' went through the clipboard)
+        lay = ["Turkish", "English (US)"]
+        calls = []
+
+        def run(argv, *a, **k):
+            calls.append(argv)
+            return '{"names":["Turkish","English (US)"],"current_idx":1}'
+        with mock.patch.dict(os.environ, {"NIRI_SOCKET": "/run/user/1000/niri.sock", "STEELHAND_DESKTOP": ""}), \
+                mock.patch.object(km, "_run", side_effect=run):
+            self.assertEqual(km.desktop(), "niri")
+            self.assertEqual(km.active_group(lay), (1, "niri msg keyboard-layouts"))
+            notes = []
+            self.assertEqual(km.active_group(["English (US)", "German"], notes=notes), (None, ""))
+            self.assertIn("differ", notes[0])
+        self.assertEqual(calls[0], ["niri", "msg", "--json", "keyboard-layouts"])
+        self.assertIsNone(km.parse_niri_layouts("Error: error connecting to the niri socket"))
+        self.assertEqual(km.parse_niri_layouts('{"names":["a"],"current_idx":null}'), {"names": ["a"], "index": None})
+
     def test_numlock_never_needed(self):
         # digits/symbols never come from keypad keys (whose meaning depends on NumLock)
         for k in (TR, US, km.build_keymap(self.USTR, group=1)):

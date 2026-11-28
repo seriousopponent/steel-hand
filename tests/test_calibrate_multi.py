@@ -201,6 +201,35 @@ class TestGeometry(unittest.TestCase):
             cal.Calibration(d)
 
 
+class TestLayoutHoles(unittest.TestCase):
+    def test_probe_points_in_layout_holes(self):
+        # niri 26.04, Virtual-3 (1600x900) below Virtual-1 at (400, 1080) and Virtual-1/2 at x=2000/3920:
+        # half of the bounding-box probe grid lies off every output; niri ignores those moves, and
+        # the automatic calibration failed with "8 of 16 probe motions produced no event"
+        rects = [(2000, 0, 1920, 1080), (3920, 0, 1280, 1024), (400, 1080, 1600, 900)]
+        self.assertTrue(cal.in_layout_hole((0.06, 0.06), rects))       # (688, 119): above Virtual-3, left of V-1
+        self.assertFalse(cal.in_layout_hole((0.5, 0.25), rects))       # inside Virtual-1
+        self.assertFalse(cal.in_layout_hole((0.1, 0.9), rects))        # inside Virtual-3
+        self.assertTrue(cal.in_layout_hole((0.94, 0.94), rects))       # below Virtual-2
+        side = [(0, 0, 1920, 1080), (1920, 0, 1280, 1024)]
+        self.assertTrue(cal.in_layout_hole((0.9, 0.97), side))          # under the shorter monitor
+        self.assertFalse(cal.in_layout_hole((0.5, 0.5), side))
+        self.assertFalse(cal.in_layout_hole((0.5, 0.5), []))
+
+
+class TestPopupFallback(unittest.TestCase):
+    def test_x11_windows_left_on_the_focused_output(self):
+        # i3 4.25 (Arch, Xorg, 3 heads): all calibration windows landed on Virtual-1, so automatic
+        # calibration failed and every pointer action was refused; X11 now re-places them as
+        # override-redirect windows
+        want = [[0, 0, 1920, 1080], [1920, 0, 1280, 1024], [400, 1080, 1600, 900]]
+        got = [[0, 0, 1920, 1080]] * 3
+        self.assertEqual(cal.popup_fallback("x11", want, got), [1, 2])
+        self.assertEqual(cal.popup_fallback("x11", want, [want[0], None]), [1, 2])
+        self.assertEqual(cal.popup_fallback("x11", want, want), [])
+        self.assertEqual(cal.popup_fallback("wayland", want, got), [])      # river: refused, as before
+
+
 class TestActiveOutputPointer(unittest.TestCase):
     def setUp(self):
         os.environ.pop("STEELHAND_POINTER_INSTANT", None)
