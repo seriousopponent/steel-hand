@@ -180,6 +180,10 @@ class Harness(Gtk.Window):
             d["stop"] = bool(e.is_scroll_stop_event())
         except Exception:
             pass
+        try:
+            d["emulated"] = bool(e.get_pointer_emulated())   # X11: legacy buttons made from valuators
+        except Exception:
+            pass
         log("scroll", **d)
         return True
 

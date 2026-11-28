@@ -482,8 +482,9 @@ class TestDrawing(unittest.TestCase):
 
 
 class FakeBus:
-    def __init__(self, caps=("actions", "body", "persistence")):
+    def __init__(self, caps=("actions", "body", "persistence"), server=None):
         self.caps = list(caps)
+        self.server = server
         self.calls = []
         self.subs = []
         self.next_id = 41
@@ -492,6 +493,8 @@ class FakeBus:
         self.calls.append((method, params.unpack() if params is not None else None))
         if method == "GetCapabilities":
             return _V((self.caps,))
+        if method == "GetServerInformation" and self.server:
+            return _V((self.server, "vendor", "1", "1.2"))
         if method == "Notify":
             self.next_id += 1
             return _V((self.next_id,))
@@ -658,6 +661,101 @@ class TestNotifyFallback(unittest.TestCase):
                 raise RuntimeError("org.freedesktop.DBus.Error.ServiceUnknown")
         with self.assertRaises(ind.Unavailable):
             ind.NotifyIndicator(bus=Broken())
+
+
+class TestGnomeNotifyBanner(unittest.TestCase):
+    """GNOME Shell: a short critical banner with Stop, then a low-urgency copy in the tray; the
+    server's "sync" is answered only once that banner is gone."""
+
+    def setUp(self):
+        try:
+            import gi  # noqa: F401
+        except ImportError:  # pragma: no cover
+            self.skipTest("PyGObject missing")
+        self.dir = tempfile.mkdtemp(prefix="sh-ind-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.stop = os.path.join(self.dir, "STOP")
+        self.r, self.w = os.pipe()
+        os.set_blocking(self.r, False)
+        self.addCleanup(os.close, self.r)
+        self.addCleanup(os.close, self.w)
+        self.t = [100.0]
+        self.bus = FakeBus(("actions", "body", "persistence"), server="gnome-shell")
+        self.n = ind.NotifyIndicator(bus=self.bus, banner_s=3.0)
+        self.ctl = ind.Controller(out_fd=self.w, stop_path=self.stop, idle_s=8, lng="en", clock=lambda: self.t[0])
+        self.n.ctl = self.ctl
+        self.ctl.attach(self.n)
+
+    def out(self):
+        try:
+            data = os.read(self.r, 65536).decode()
+        except BlockingIOError:
+            return []
+        return [json.loads(x) for x in data.splitlines() if x.strip()]
+
+    def ops(self):
+        return [(m, p) for m, p in self.bus.calls if m in ("Notify", "CloseNotification")]
+
+    def test_banner_then_tray_and_sync_waits(self):
+        self.assertTrue(self.n.info()["banner_gate"])
+        self.ctl.handle({"t": "action", "kind": "click"})
+        self.ctl.handle({"t": "sync", "id": 7})
+        (m, p), = self.ops()
+        self.assertEqual(p[6]["urgency"], 2)              # the banner: critical, Stop visible on it
+        self.assertEqual(p[5], ["stop", "Stop"])
+        banner_id = self.n.nid
+        self.assertEqual([o for o in self.out() if o["t"] == "clear"], [])   # not while it is up
+        self.assertAlmostEqual(self.n.next_wake(self.t[0]), 3.0, delta=0.01)  # the loop wakes for the swap
+        self.t[0] += 3.0
+        self.ctl.update()
+        ops = self.ops()
+        self.assertEqual(ops[1], ("CloseNotification", (banner_id,)))
+        m, p = ops[2]
+        self.assertEqual(m, "Notify")
+        self.assertEqual(p[1], 0)                         # a new notification, not a replacement
+        self.assertEqual(p[6]["urgency"], 0)              # low urgency: GNOME never pops a banner for it
+        self.assertTrue(p[6]["resident"])
+        self.assertEqual(p[5], ["stop", "Stop"])          # Stop stays reachable from the tray
+        self.assertEqual([o for o in self.out() if o["t"] == "clear"], [])   # compositor settle time
+        self.t[0] += ind.BANNER_SETTLE_S
+        self.ctl.update()
+        self.assertEqual([o["id"] for o in self.out() if o["t"] == "clear"], [7])
+        # more actions in the same session: no banner again, sync answered at once
+        n_ops = len(self.ops())
+        for k in ("type", "scroll", "key"):
+            self.ctl.handle({"t": "action", "kind": k})
+        self.ctl.handle({"t": "sync", "id": 8})
+        self.assertEqual(len(self.ops()), n_ops)
+        self.assertEqual([o["id"] for o in self.out() if o["t"] == "clear"], [8])
+        # Stop from the tray copy
+        self.bus.emit("ActionInvoked", (self.n.nid, "stop"))
+        self.assertTrue(os.path.exists(self.stop))
+        self.assertEqual(self.ctl.model.phase, ind.STOPPED)
+        self.assertIn("user_stop", [o["t"] for o in self.out()])
+
+    def test_human_closing_the_banner_keeps_stop_in_the_tray(self):
+        self.ctl.handle({"t": "action", "kind": "click"})
+        self.ctl.handle({"t": "sync", "id": 1})
+        self.bus.emit("NotificationClosed", (self.n.nid, 2))
+        m, p = self.ops()[-1]
+        self.assertEqual((m, p[6]["urgency"], p[5]), ("Notify", 0, ["stop", "Stop"]))
+        self.t[0] += ind.BANNER_SETTLE_S
+        self.ctl.update()
+        self.assertEqual([o["id"] for o in self.out() if o["t"] == "clear"], [1])
+
+    def test_zero_banner_time_goes_straight_to_the_tray(self):
+        n = ind.NotifyIndicator(bus=self.bus, banner_s=0)
+        self.assertFalse(n.info()["banner_gate"])
+        n.ctl = self.ctl
+        self.ctl.attach(n)
+        self.ctl.handle({"t": "action", "kind": "click"})
+        (m, p), = self.ops()
+        self.assertEqual(p[6]["urgency"], 0)
+
+    def test_sync_is_answered_at_once_by_backends_without_banners(self):
+        self.ctl.backend = None
+        self.ctl.handle({"t": "sync", "id": 3})
+        self.assertEqual(self.out(), [{"t": "clear", "id": 3}])
 
 
 def _helper_env(home, **extra):

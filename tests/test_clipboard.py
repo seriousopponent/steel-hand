@@ -237,7 +237,11 @@ class FakeCliBackends(unittest.TestCase):
         self.assertFalse(clipboard.set_text("x"))
 
     def test_chain_by_session(self):
+        # GNOME: no data-control; wl-copy/wl-paste steal keyboard focus for each call, the XWayland
+        # selection (bridged by Mutter) does not -> it comes before wl-clipboard
         self.session("wayland", desktop="GNOME", DISPLAY=":0", WAYLAND_DISPLAY="w")
+        self.assertEqual(clipboard._chain(), ["wayland-data-control", "xwayland", "wl-clipboard"])
+        self.session("wayland", desktop="KDE", DISPLAY=":0", WAYLAND_DISPLAY="w")
         self.assertEqual(clipboard._chain(), ["wayland-data-control", "wl-clipboard", "xwayland"])
         self.session("wayland", desktop="sway", DISPLAY=":0", WAYLAND_DISPLAY="w")
         self.assertEqual(clipboard._chain(), ["wayland-data-control", "wl-clipboard"])

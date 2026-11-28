@@ -113,6 +113,11 @@ saniyelik boşta kalmadan sonra solar ve bir sonraki eylemle geri gelir.
   `zwlr_layer_shell_v1` uygulayan diğerleri); X11'de GTK 3 override-redirect kaplaması; kaplamanın
   mümkün olmadığı yerde (Wayland üzerinde GNOME) Durdur eylemli bir masaüstü bildirimi. Kaplama için
   pycairo (X11'de ayrıca GTK 3) gerekir; yoksa bildirime düşer.
+- GNOME'da (Wayland) bildirim, yapay zekâ çalışmaya başladığında yaklaşık 3 sn boyunca Stop düğmeli
+  bir şerit olarak görünür; yapay zekâ şerit kaybolana kadar bekler, yani şerit hiçbir ekran
+  görüntüsüne girmez ve hiçbir tıklamayı yutmaz. Sonrasında bildirim saat menüsünde durur (saatin
+  yanında nokta); Stop, genişletme okunun altındadır. `STEELHAND_INDICATOR_BANNER_S` şerit süresini
+  belirler (0 = yalnızca saat menüsü).
 - `STEELHAND_INDICATOR=off` göstergeyi kapatır. O zaman yapay zekâ denetiminin ekranda hiçbir işareti
   olmaz. Kullanılabilir bir gösterge arka ucu yoksa `steel-hand --doctor` uyarır.
 
@@ -335,6 +340,7 @@ durmuş olmaz). Sunucu uzun çağrılar sırasında `ping`'lere yanıt vermeyi s
 | `STEELHAND_CLICK_SEPARATION_MS` | Ayrı tıklama eylemleri arasındaki en kısa boşluk, 0-5000 (varsayılan 550) |
 | `STEELHAND_INDICATOR` | `auto` (varsayılan), `off`/`0` (gösterge yok) veya `notify` (yalnızca bildirim) |
 | `STEELHAND_INDICATOR_IDLE_S` | Son eylemden sonra kaplamanın ekranda kalma süresi, 1-3600 sn (varsayılan 8) |
+| `STEELHAND_INDICATOR_BANNER_S` | Yalnızca GNOME bildirimi: şeridin saat menüsüne geçmeden önce göründüğü süre (varsayılan 3 sn, 0 = şerit yok) |
 | `STEELHAND_INDICATOR_COLOR` | Vurgu rengi: `#rrggbb`, `#rgb` veya `r,g,b` |
 | `STEELHAND_INDICATOR_POSITION` | Şerit konumu: `top` (varsayılan) veya `bottom` |
 | `STEELHAND_SCREENSHOT_BACKEND` | Tek bir yakalama arka ucunu zorlar (yukarıdaki listeden bir ad, ayrıca `custom`) |
@@ -383,8 +389,8 @@ de orada denenmiştir (bir monitörün kapatılması, üst üste, çapraz, 1,5 �
 çıkarıp takma): bir sonraki işaretçi eylemi değişikliği fark eder, değişiklikten önce alınmış ekran
 görüntüsünün koordinatları yeni bir ekran görüntüsü alınana kadar reddedilir, yeni düzen kendiliğinden
 kalibre edilir, bilinen düzen kayıtlı kalibrasyonunu kullanır. Yansıtılan (mirror) monitörler kalibre
-edilemez; yan yana dizilene kadar işaretçi eylemleri reddedilir. Gerçek donanımda üç ve daha fazla
-monitör ile GNOME ve KDE'de fiziksel tak-çıkar çalıştırılmamıştır. Kalibrasyon pencerelerinin üstü başka bir tam ekran pencereyle
+edilemez; yan yana dizilene kadar işaretçi eylemleri reddedilir. GNOME ve KDE'de sanal bağlayıcının takılması, çıkarılması ve yeniden takılması da aynı biçimde
+fark edilmiştir. Gerçek donanımda üç ve daha fazla monitör çalıştırılmamıştır. Kalibrasyon pencerelerinin üstü başka bir tam ekran pencereyle
 örtülmemelidir.
 
 İşaretçi yolunun güvenlik kuralları: monitör düzeni okunamıyorsa ve birden çok monitör olduğuna dair
@@ -488,6 +494,9 @@ denetler ve `RESULT: OK` ya da `PROBLEMS FOUND` yazar:
 - Pano araçları yalnızca metinle çalışır. Oturumunuzda hiçbir arka uç çalışmıyorsa panoyu
   kullanılamaz olarak bildirirler.
 - XTEST arka ucu yalnızca tam adımlarla kaydırır ve yalnızca X11 oturumlarına ulaşır.
+- X11'de uinput ile tam tekerlek adımları XTEST üzerinden gönderilir (GTK3 bir aygıtın ilk yumuşak
+  kaydırma olayını atar); orada adımın kesri GTK3 uygulamalarına hiç ulaşmayabilir. GNOME Wayland'da
+  yarım adım tam adım olarak ulaşır.
 - Flatpak ve Snap sandbox'ları algılanır ama özel olarak desteklenmez.
 - Ekran görüntüleri tüm masaüstünü kapsar; pencere başına yakalama yoktur. Kill switch devredeyken de
   ekran görüntüsü ve zoom çalışır.

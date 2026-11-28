@@ -28,6 +28,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -143,6 +144,8 @@ def _file_tool(argv_tpl: list[str], tmpdir: str, ext: str = "png") -> str:
 
 
 _LATE_REPLY_WAIT_S = 900.0
+_PROBE_LATE_REPLY_WAIT_S = 3600.0   # the --doctor probe process lingers this long for a late answer
+_late_threads: list = []
 
 
 def _uri_path(uri) -> str | None:
@@ -151,12 +154,14 @@ def _uri_path(uri) -> str | None:
     return urllib.parse.unquote(urllib.parse.urlparse(uri).path)
 
 
-def _reap_late_portal_reply(bus, handle: str, wait_s: float = _LATE_REPLY_WAIT_S) -> threading.Thread:
+def _reap_late_portal_reply(bus, handle: str, wait_s: float | None = None) -> threading.Thread:
     """A timed-out portal request stays open (its permission dialog must stay answerable).  When
     the human approves it later, the portal still writes the screenshot -- on GNOME into
     ~/Pictures -- and nobody would read or delete it.  Wait for that late reply in the background
     and delete the file.  Returns once the thread listens, so no reply can slip through."""
     ready = threading.Event()
+    if wait_s is None:
+        wait_s = _LATE_REPLY_WAIT_S
 
     def run():
         ctx = GLib.MainContext.new()
@@ -191,8 +196,14 @@ def _reap_late_portal_reply(bus, handle: str, wait_s: float = _LATE_REPLY_WAIT_S
 
     t = threading.Thread(target=run, name="steelhand-portal-late-reply", daemon=True)
     t.start()
+    _late_threads[:] = [x for x in _late_threads if x.is_alive()] + [t]
     ready.wait(5)
     return t
+
+
+def pending_late_replies() -> int:
+    """Timed-out portal requests whose answer is still awaited (e.g. an open permission dialog)."""
+    return sum(1 for t in _late_threads if t.is_alive())
 
 
 # --------------------------------------------------------------------------- backends
@@ -679,3 +690,97 @@ def reencode(data: bytes, quality: int = 60) -> tuple[bytes, str, int, int]:
         raise ScreenError("image decode failed")
     out, mime = _encode(pb, "jpeg", quality)
     return out, mime, pb.get_width(), pb.get_height()
+
+
+# --------------------------------------------------------------------------- --doctor probe
+def doctor_probe(max_long_edge: int = 1568, timeout: float | None = None) -> dict:
+    """The --doctor capture check, run in a separate process that may outlive the doctor.
+
+    A first portal capture on GNOME/KDE shows a permission dialog.  If nobody answers it before the
+    capture times out, the request stays open; when the human approves it later the portal writes
+    a screenshot (GNOME: ~/Pictures/Screenshot.png) for a request whose sender is gone.  In-process
+    reapers die with the doctor, and org.freedesktop.portal.Request.Close does not help (GNOME's
+    portal blocks it until the dialog is answered).  So the probe runs in a child that reports its
+    result at once and, if a request is still open, stays alive (own session, no terminal I/O)
+    until the dialog is answered -- deleting that file -- or _PROBE_LATE_REPLY_WAIT_S passes.
+    Returns {"size", "scaled", "shot": {...}, "backend_info", "late_pending", "pid"} or "error"."""
+    import json
+    import select
+    if timeout is None:
+        timeout = 2 * _CHAIN_BUDGET + 10.0
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    penv = dict(os.environ)
+    penv["PYTHONPATH"] = pkg_parent + (os.pathsep + penv["PYTHONPATH"] if penv.get("PYTHONPATH") else "")
+    r, w = os.pipe()
+    try:
+        p = subprocess.Popen([sys.executable, "-m", "steelhand.screen", "--probe", str(int(max_long_edge)), str(w)],
+                             pass_fds=(w,), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, env=penv, cwd="/", start_new_session=True)
+    except OSError as e:
+        os.close(r)
+        os.close(w)
+        return {"error": "could not start the capture probe: %s" % e}
+    os.close(w)
+    buf = b""
+    end = time.monotonic() + timeout
+    try:
+        while b"\n" not in buf:
+            left = end - time.monotonic()
+            if left <= 0:
+                return {"error": "the capture probe (pid %d) did not answer within %.0f s" % (p.pid, timeout),
+                        "pid": p.pid}
+            if not select.select([r], [], [], left)[0]:
+                continue
+            chunk = os.read(r, 65536)
+            if not chunk:
+                break
+            buf += chunk
+    finally:
+        os.close(r)
+    try:
+        res = json.loads(buf.split(b"\n", 1)[0].decode())
+    except ValueError:
+        return {"error": "the capture probe exited without a result (rc=%s)" % p.poll(), "pid": p.pid}
+    if not res.get("late_pending"):
+        try:
+            p.wait(5)
+        except subprocess.TimeoutExpired:
+            pass
+    return res
+
+
+def _probe_main(out_fd: int, max_long_edge: int) -> int:
+    """Child side of doctor_probe(): capture, report one JSON line on out_fd, close it, then wait
+    for the late answer of a request that timed out (the reaper deletes the file it brings)."""
+    import json
+    global _LATE_REPLY_WAIT_S
+    _LATE_REPLY_WAIT_S = _PROBE_LATE_REPLY_WAIT_S
+    res: dict = {"pid": os.getpid()}
+    try:
+        res["size"] = list(screen_size())
+        res["scaled"] = list(scaled_size(max_long_edge))
+        t0 = time.monotonic()
+        data, mime, w, h = screenshot(max_long_edge)
+        res["shot"] = {"w": w, "h": h, "mime": mime, "bytes": len(data), "s": round(time.monotonic() - t0, 2)}
+    except Exception as e:  # noqa: BLE001
+        res["error"] = "%s: %s" % (type(e).__name__, e)
+    try:
+        res["backend_info"] = backend_info()
+    except Exception:  # noqa: BLE001
+        pass
+    res["late_pending"] = pending_late_replies()
+    try:
+        os.write(out_fd, (json.dumps(res, default=str) + "\n").encode())
+    except OSError:
+        pass
+    finally:
+        os.close(out_fd)
+    for t in list(_late_threads):
+        t.join()
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--probe":
+        sys.exit(_probe_main(int(sys.argv[3]), int(sys.argv[2])))
+    sys.exit(2)

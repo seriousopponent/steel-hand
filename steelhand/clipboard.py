@@ -3,9 +3,11 @@
 Backends, tried in this order per session type (the first that works is remembered):
 
  Wayland   wayland-data-control   raw ext_/zwlr_data_control protocol (needs no focus)
-           wl-clipboard           `wl-copy` / `wl-paste` if installed
+           wl-clipboard           `wl-copy` / `wl-paste` if installed (they take keyboard focus
+                                  for a moment through a 1x1 surface)
            xwayland               GNOME/KDE only: X11 selection owner under XWayland, which the
-                                  compositor bridges to Wayland clients (last resort)
+                                  compositor bridges to Wayland clients (GNOME: before
+                                  wl-clipboard, as it needs no focus; KDE: last resort)
  X11       x11-native             ctypes Xlib selection owner/reader (UTF8_STRING, TARGETS; INCR both
                                   ways: the owner chunks payloads above one X request / 1 MiB)
            xclip / xsel          if installed
@@ -790,7 +792,14 @@ def _chain() -> list[str]:
     if st == "wayland":
         chain = ["wayland-data-control", "wl-clipboard"]
         if env.desktop() in ("gnome", "kde") and env.x11_display():
-            chain.append("xwayland")
+            if env.desktop() == "gnome":
+                # Mutter has no data-control protocol, and wl-copy / wl-paste each map a 1x1
+                # surface to get keyboard focus: every read or write took the focus away from the
+                # user's window and gave it back (6 focus changes per write+read, GNOME 51).  The
+                # X11 selection under XWayland, which Mutter bridges both ways, needs no focus.
+                chain.insert(1, "xwayland")
+            else:
+                chain.append("xwayland")
         return chain
     if st == "x11":
         return ["x11-native", "xclip/xsel"]

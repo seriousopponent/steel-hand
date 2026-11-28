@@ -772,6 +772,19 @@ def _ind_send(obj, start=True):
         c.send(obj)
 
 
+def _ind_wait_clear():
+    """GNOME notification mode: the indicator opens each control session with a banner over the top
+    of the screen; wait (abortable, capped) until it is gone, so the AI neither clicks it nor sees it.
+    Returns True if this indicator has such a banner (whether or not one was up)."""
+    c = _indicator(start=False)
+    if c is None or not getattr(c, "banner_gate", False):
+        return False
+    if not c.wait_clear(abort=abort_requested) and c.alive and not _IND.get("banner_warned"):
+        _IND["banner_warned"] = True
+        log.warning("indicator banner did not clear within the timeout; continuing anyway")
+    return True
+
+
 def _ind_action(kind, detail=None, dur=0.0):
     msg = {"t": "action", "kind": kind}
     if detail:
@@ -779,6 +792,10 @@ def _ind_action(kind, detail=None, dur=0.0):
     if dur:
         msg["dur"] = round(float(dur), 2)
     _ind_send(msg)
+    if _ind_wait_clear():
+        # the human may have pressed Stop (or the client cancelled) while the banner was up
+        _check_kill()
+        _check_call_abort(f"before {kind}")
 
 
 def _capture(fn):
@@ -786,6 +803,7 @@ def _capture(fn):
     c = _indicator(start=False)
     if c is None:
         return fn()
+    _ind_wait_clear()
     with c.hidden() as ok:
         if not ok and c.alive and not _IND["warned"]:
             _IND["warned"] = True
@@ -2308,12 +2326,32 @@ def selftest():
             print(f"[warn] {modname}.{fn}(): {type(e).__name__}: {e}")
     try:
         scr = _mod("screen")
-        print(f"[ok]   physical screen size: {scr.screen_size()}  scaled: {scr.scaled_size(max_edge())}")
-        t0 = time.time()
-        data, mime, w, h = scr.screenshot(max_edge())
-        print(f"[ok]   screenshot: {w}x{h} {mime} {len(data)} bytes in {time.time() - t0:.2f}s")
-        if callable(getattr(scr, "backend_info", None)):
-            _pp("screen.backend_info()", scr.backend_info())
+        probe = None if _fake() else getattr(scr, "doctor_probe", None)
+        if callable(probe):
+            # in a child process: a permission dialog answered after the doctor exited must not
+            # leave a screenshot behind (see screen.doctor_probe)
+            r = probe(max_edge())
+            if r.get("size"):
+                print(f"[ok]   physical screen size: {tuple(r['size'])}  scaled: {tuple(r.get('scaled') or ())}")
+            shot = r.get("shot")
+            if shot:
+                print(f"[ok]   screenshot: {shot['w']}x{shot['h']} {shot['mime']} {shot['bytes']} bytes in "
+                      f"{shot['s']:.2f}s")
+            if r.get("backend_info"):
+                _pp("screen.backend_info()", r["backend_info"])
+            if r.get("error"):
+                ok = False
+                print(f"[FAIL] screen: {r['error']}")
+            if r.get("late_pending"):
+                print(f"[info] the screenshot permission dialog is still open: answer it when you like; a "
+                      f"background helper (pid {r.get('pid')}) deletes the test screenshot the portal saves then")
+        else:
+            print(f"[ok]   physical screen size: {scr.screen_size()}  scaled: {scr.scaled_size(max_edge())}")
+            t0 = time.time()
+            data, mime, w, h = scr.screenshot(max_edge())
+            print(f"[ok]   screenshot: {w}x{h} {mime} {len(data)} bytes in {time.time() - t0:.2f}s")
+            if callable(getattr(scr, "backend_info", None)):
+                _pp("screen.backend_info()", scr.backend_info())
     except Exception as e:
         ok = False
         print(f"[FAIL] screen: {type(e).__name__}: {e}")
@@ -2347,3 +2385,4 @@ def selftest():
         print(f"[warn] indicator: {type(e).__name__}: {e}")
     print("RESULT:", "OK" if ok else "PROBLEMS FOUND")
     return 0 if ok else 1
+

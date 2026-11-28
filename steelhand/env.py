@@ -604,6 +604,34 @@ def _target_session(uid: int, base: dict) -> tuple[dict | None, str]:
     return None, "no graphical login session of uid %d" % uid
 
 
+def _manager_session(uid: int, base: dict) -> str | None:
+    """Id of the user's systemd user-manager session (logind Class=manager), or None.  GNOME and
+    Plasma start their session services from `systemd --user`, so those processes carry this
+    audit session id, not the graphical login session's."""
+    for sid in _loginctl(["show-user", str(uid), "-p", "Sessions"], base).get("Sessions", "").split():
+        st = _loginctl(["show-session", sid, "-p", "Class", "-p", "User"], base)
+        if st.get("Class") in ("manager", "manager-early") and st.get("User") == str(uid):
+            return sid
+    return None
+
+
+def _socket_peer(path: str, uid: int) -> int | None:
+    """PID of the (same-uid) server process listening on unix socket `path`, via SO_PEERCRED."""
+    import socket
+    import struct
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.settimeout(0.5)
+            s.connect(path)
+            pid, puid, _gid = struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        finally:
+            s.close()
+    except OSError:
+        return None
+    return pid if pid > 0 and puid == uid else None
+
+
 def _live_wayland_sockets(rd: str | None, uid: int) -> list[str]:
     if not rd:
         return []
@@ -716,14 +744,27 @@ def _recover(info: dict) -> None:
         target, how = _target_session(uid, base)
         info["login_session"] = how
     if accepted is None and "session" in allowed and target:
-        for pid, name, se, n in _session_processes(target.get("Id", ""), uid, rd):
-            vals, why = _check_source(se, rd, uid, trusted=False)
-            label = "login session %s process pid %d (%s, %d alike)" % (target.get("Id"), pid, name, n)
-            if vals is None:
-                info["rejected"].append("%s: %s" % (label, why))
-                continue
-            accepted = (vals, label)
-            break
+        sids = [(target.get("Id", ""), "login session %s" % target.get("Id"))]
+        mgr = _manager_session(uid, base)
+        if mgr and mgr != target.get("Id"):
+            # GNOME / Plasma (systemd startup): the shell, the panel and the apps run under the user
+            # manager, so the graphical login session itself holds no process with a display
+            sids.append((mgr, "user manager session %s" % mgr))
+        typ = target.get("Type")
+        for sid, what in sids:
+            for pid, name, se, n in _session_processes(sid, uid, rd):
+                vals, why = _check_source(se, rd, uid, trusted=False)
+                label = "%s process pid %d (%s, %d alike)" % (what, pid, name, n)
+                if vals is not None and sid == mgr and not vals.get("WAYLAND_DISPLAY" if typ == "wayland" else "DISPLAY"):
+                    vals, why = None, "no %s display, but login session %s is %s" % (
+                        "Wayland" if typ == "wayland" else "X11", target.get("Id"), typ)
+                if vals is None:
+                    info["rejected"].append("%s: %s" % (label, why))
+                    continue
+                accepted = (vals, label)
+                break
+            if accepted is not None:
+                break
     sysenv = _systemd_env(base) if ("systemd" in allowed and rd) else None
     if accepted is None and sysenv is not None:
         vals, why = _check_source(sysenv, rd, uid, trusted=False)
@@ -769,6 +810,16 @@ def _recover(info: dict) -> None:
                 put("XDG_CURRENT_DESKTOP", target["Desktop"], src)
                 put("XDG_SESSION_DESKTOP", target["Desktop"], src)
             put("XDG_SESSION_ID", target.get("Id", ""), src)
+        if rec.get("WAYLAND_DISPLAY") and not any(e.get(k) for k in _DESKTOP_VARS):
+            # logind knows no desktop (seen with GDM autologin on Fedora 45 GNOME): ask the
+            # compositor that serves the socket we adopted (same uid, SO_PEERCRED)
+            pid = _socket_peer(os.path.join(rd or "", e["WAYLAND_DISPLAY"]), uid)
+            ce = _proc_environ(pid) if pid else None
+            if ce:
+                label = "compositor pid %d (%s) of %s" % (pid, (_proc_status(pid) or {}).get("name", "?"),
+                                                          e["WAYLAND_DISPLAY"])
+                for k in _DESKTOP_VARS:
+                    put(k, ce.get(k, ""), label)
         if rec.get("WAYLAND_DISPLAY") or rec.get("DISPLAY"):
             info["source"] = "loginctl/sockets"
     if not (e.get("WAYLAND_DISPLAY") or e.get("DISPLAY")):

@@ -1760,3 +1760,76 @@ class TestReviewFixes2(unittest.TestCase):
         self.assertIn("released where the pointer was, at (100, 200) in screenshot coordinates", text)
         self.assertNotIn("normalized", text)                # worded once, in screenshot pixels
         self.assertEqual(c._buttons_down, set())
+
+
+class TestIndicatorBannerGate(unittest.TestCase):
+    """GNOME notification mode: no action and no capture while the indicator's banner is up, and a
+    Stop pressed on that banner during the wait still stops the pending action."""
+
+    def setUp(self):
+        from unittest import mock
+        sys.path.insert(0, ROOT)
+        from steelhand import server
+        self.s = server
+        self.home = tempfile.mkdtemp(prefix="sh-gate-")
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.fakelog = os.path.join(self.home, "fake.log")
+        self.stop = os.path.join(self.home, "STOP")
+        env = {"HOME": self.home, "STEELHAND_FAKE_BACKENDS": "1", "STEELHAND_FAKE_LOG": self.fakelog,
+               "STEELHAND_SETTLE_MS": "0", "STEELHAND_STOP_FILE": self.stop}
+        p = mock.patch.dict(os.environ, env)
+        p.start()
+        self.addCleanup(p.stop)
+        for k in ("STEELHAND_DISABLED", "XDG_CONFIG_HOME"):
+            os.environ.pop(k, None)
+        server._INPUT = None
+        saved = dict(server._IND)
+        self.addCleanup(server._IND.update, saved)
+        self.addCleanup(setattr, server, "_INPUT", None)
+        self.events = []
+        test = self
+
+        class GateClient:
+            alive, banner_gate, hitboxes = True, True, []
+
+            def send(self, obj):
+                test.events.append(("send", obj.get("t")))
+                return True
+
+            def wait_clear(self, timeout=None, abort=None):
+                test.events.append(("wait_clear",))
+                if test.press_stop_during_wait:
+                    open(test.stop, "w").close()
+                return True
+
+            import contextlib
+
+            @contextlib.contextmanager
+            def hidden(self, timeout=0.15):
+                test.events.append(("hidden",))
+                yield True
+
+        self.press_stop_during_wait = False
+        server._IND.update(client=GateClient(), gave_up=False)
+
+    def keys_pressed(self):
+        if not os.path.exists(self.fakelog):
+            return []
+        with open(self.fakelog) as f:
+            return [json.loads(x) for x in f if x.strip() and json.loads(x)["call"] == "key"]
+
+    def test_action_waits_for_the_banner(self):
+        self.s.run_action({"action": "key", "text": "a", "screenshot": False})
+        self.assertEqual(self.events[:2], [("send", "action"), ("wait_clear",)])
+        self.assertEqual(len(self.keys_pressed()), 1)
+
+    def test_stop_pressed_while_the_banner_is_up_stops_the_action(self):
+        self.press_stop_during_wait = True
+        with self.assertRaises(self.s.ActionError) as cm:
+            self.s.run_action({"action": "key", "text": "a", "screenshot": False})
+        self.assertIn("DISABLED", str(cm.exception))
+        self.assertEqual(self.keys_pressed(), [])
+
+    def test_capture_waits_for_the_banner_before_hiding(self):
+        self.s._capture(lambda: self.events.append(("capture",)))
+        self.assertEqual(self.events, [("wait_clear",), ("hidden",), ("capture",)])

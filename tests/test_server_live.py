@@ -166,6 +166,10 @@ class TestServerLive(unittest.TestCase):
             cls.W, cls.H = int(m.group(1)), int(m.group(2))
             cls.human = ui.create_pointer(settle=0.6)     # "the human's mouse"
             cls.h.cmd("focus-text")
+            from steelhand import indicator as ind
+            # GNOME Wayland & co: a desktop notification instead of the overlay (no border, no
+            # on-screen Stop button with a hit-box), so the overlay checks below do not apply
+            cls.overlay = ind.backend_info().get("backend") in ("wayland-layer-shell", "x11-overlay")
         except BaseException:
             cls.tearDownClass()
             raise
@@ -241,6 +245,8 @@ class TestServerLive(unittest.TestCase):
         self.assertTrue(m and abs(int(m.group(1)) - 300) <= 1 and abs(int(m.group(2)) - 300) <= 1, r)
 
     def test_02_latency_and_clean_screenshots(self):
+        if not self.overlay:
+            self.skipTest("the indicator here is a desktop notification, not the overlay")
         lat = {"click_with_screenshot": [], "click_no_screenshot": [], "type_50_chars": [],
                "key_combo": []}
         dirty = []
@@ -282,6 +288,8 @@ class TestServerLive(unittest.TestCase):
 
     def test_03_stop_button_click_interrupts_typing(self):
         """The 'human' clicks the indicator's real Stop button with their own mouse mid-type."""
+        if not self.overlay:
+            self.skipTest("the indicator here is a desktop notification, not the overlay")
         x0, y0, x1, y1 = self.stop_box()
         bx, by = (x0 + x1) / 2, (y0 + y1) / 2
         self.h.cmd("clear")
@@ -389,6 +397,8 @@ class TestServerLive(unittest.TestCase):
         self.assertFalse(os.path.exists(self.stop))
 
     def test_04_drag_never_crosses_stop_button(self):
+        if not self.overlay:
+            self.skipTest("the indicator here is a desktop notification, not the overlay")
         x0, y0, x1, y1 = self.stop_box()
         y = (y0 + y1) // 2
         t = self.h.mark()

@@ -110,6 +110,10 @@ The overlay fades out after a few idle seconds and returns with the next action.
   and others that implement `zwlr_layer_shell_v1`); a GTK 3 override-redirect overlay on X11; a
   desktop notification with a Stop action where no overlay is possible (GNOME on Wayland). The
   overlay needs pycairo (and GTK 3 on X11); if they are missing it falls back to the notification.
+- On GNOME (Wayland) the notification appears as a banner with a Stop button for about 3 s when the
+  AI starts working; the AI waits until it is gone, so the banner is never in a screenshot and never
+  takes a click. After that the notification stays in the clock menu (a dot on the clock), with Stop
+  under its expand arrow. `STEELHAND_INDICATOR_BANNER_S` sets the banner time (0 = clock menu only).
 - `STEELHAND_INDICATOR=off` turns the indicator off. Then you get no on-screen sign of AI control.
   `steel-hand --doctor` warns when no indicator backend is usable.
 
@@ -333,6 +337,7 @@ Set them in the client's server entry (`env`) or in the shell that starts it.
 | `STEELHAND_CLICK_SEPARATION_MS` | Minimum gap between separate click actions, 0-5000 (default 550) |
 | `STEELHAND_INDICATOR` | `auto` (default), `off`/`0` (no indicator) or `notify` (notification only) |
 | `STEELHAND_INDICATOR_IDLE_S` | Seconds the overlay stays after the last action, 1-3600 (default 8) |
+| `STEELHAND_INDICATOR_BANNER_S` | GNOME notification only: seconds the banner is shown before it moves to the clock menu (default 3, 0 = no banner) |
 | `STEELHAND_INDICATOR_COLOR` | Accent colour, `#rrggbb`, `#rgb` or `r,g,b` |
 | `STEELHAND_INDICATOR_POSITION` | `top` (default) or `bottom` banner position |
 | `STEELHAND_SCREENSHOT_BACKEND` | Force one capture backend (name from the list above, plus `custom`) |
@@ -379,8 +384,8 @@ monitor disabled, stacked, diagonal, 1.5x scale; on X11 a real connector unplug 
 next pointer action notices the change, coordinates from a screenshot taken before it are refused
 until a new screenshot is taken, a new layout is calibrated automatically and a known one reuses its
 stored calibration. Mirrored monitors cannot be calibrated, so pointer actions are refused until
-they are arranged side by side. Three or more monitors on real hardware and physical hot-plug on
-GNOME and KDE have not been run. The calibration windows must not
+they are arranged side by side. On GNOME and KDE a virtual connector plug, unplug and replug was detected the same way. Three or
+more monitors on real hardware have not been run. The calibration windows must not
 be covered by another fullscreen window.
 
 Safety rules of the pointer path: when the monitor layout cannot be read and there is any sign of
@@ -482,6 +487,9 @@ input and prints `RESULT: OK` or `PROBLEMS FOUND`:
 - The clipboard tools handle text only. If no backend works on your session they report the
   clipboard as unavailable.
 - The XTEST backend scrolls in whole notches only and reaches X11 sessions only.
+- On X11 with uinput, whole wheel notches are sent through XTEST (GTK3 drops the first smooth-scroll
+  event of a device); a fraction of a notch can still arrive as nothing in GTK3 apps there. On GNOME
+  Wayland half a notch arrives as a whole one.
 - Flatpak and Snap sandboxes are detected but not specially supported.
 - Screenshots cover the whole desktop; there is no per-window capture. Screenshot and zoom still
   work while the kill switch is engaged.

@@ -516,6 +516,7 @@ class SessionEnvRecovery(unittest.TestCase):
         self.systemd: dict | None = None            # systemctl --user show-environment result
         self.sessions: dict[str, dict] = {}          # loginctl show-session ID -> properties
         self.user_display = ""                       # loginctl show-user UID -p Display
+        self.user_sessions: list[str] = []           # loginctl show-user UID -p Sessions
         real_uid_of = env._uid_of
         self.ppid = 9001
         for p in (mock.patch.object(env, "_PROC", self.proc), mock.patch.object(env, "_RUN_USER", self.run_user),
@@ -570,6 +571,8 @@ class SessionEnvRecovery(unittest.TestCase):
         if argv[0] == "loginctl":
             a = argv[2:]
             if a[0] == "show-user":
+                if "Sessions" in a:
+                    return "Sessions=%s\n" % " ".join(self.user_sessions) if self.user_sessions else None
                 return "Display=%s\n" % self.user_display if self.user_display else None
             if a[0] == "show-session" and a[1] in self.sessions:
                 return "".join("%s=%s\n" % kv for kv in self.sessions[a[1]].items())
@@ -685,6 +688,54 @@ class SessionEnvRecovery(unittest.TestCase):
         self.assertEqual((e["WAYLAND_DISPLAY"], e["XDG_SESSION_ID"]), ("wayland-1", "2"))
         self.assertEqual(info["source"], "loginctl/sockets")
         self.assertEqual(info["login_session"], "the user's graphical session 2")
+
+    def gnome_like_sessions(self):
+        """GNOME 51 / Plasma 6 (systemd startup), as seen on Fedora 45: the graphical login session
+        holds only the session leader (no display in its environment); the shell and everything
+        it starts run under the user manager, whose logind session is Class=manager.  logind has
+        no Desktop for the GDM autologin session."""
+        self.own_session(5)                                   # e.g. an ssh login: not graphical
+        self.user_display = "1"
+        self.user_sessions = ["1", "2", "5"]
+        self.sessions["1"] = {"Id": "1", "User": str(self.UID), "Type": "wayland", "Class": "user"}
+        self.sessions["2"] = {"Id": "2", "User": str(self.UID), "Type": "unspecified", "Class": "manager"}
+        self.sessions["5"] = {"Id": "5", "User": str(self.UID), "Type": "tty", "Class": "user"}
+        gnome = self.session_env(XDG_CURRENT_DESKTOP="GNOME", XDG_SESSION_DESKTOP="gnome")
+        self.process(1974, {"XDG_SESSION_TYPE": "wayland", "XDG_RUNTIME_DIR": self.rt}, sessionid=1,
+                     name="gdm-wayland-ses")
+        self.process(2282, dict(gnome, WAYLAND_DISPLAY=""), sessionid=2, name="gnome-shell")
+        self.process(3273, gnome, sessionid=2, name="gsd-xsettings")
+        self.process(3300, gnome, sessionid=2, name="nautilus")
+        return gnome
+
+    def test_session_source_finds_the_shell_under_the_user_manager(self):
+        self.listen(os.path.join(self.rt, "wayland-0"))
+        self.gnome_like_sessions()
+        info, e, facts = self.recover(dict(self.stripped, STEELHAND_ENV_SOURCES="session"))
+        self.assertEqual((facts["session_type"], facts["desktop"], e["WAYLAND_DISPLAY"]), ("wayland", "gnome", "wayland-0"))
+        self.assertIn("user manager session 2 process pid 3273 (gsd-xsettings, 2 alike)", info["source"])
+
+    def test_session_source_rejects_a_manager_process_of_the_wrong_display_kind(self):
+        self.listen(os.path.join(self.rt, "wayland-0"))
+        gnome = self.gnome_like_sessions()
+        for pid in (3273, 3300):                              # only an X11 display: not this wayland session
+            self.process(pid, dict(gnome, WAYLAND_DISPLAY="", DISPLAY=":0"), sessionid=2)
+        info, e, facts = self.recover(dict(self.stripped, STEELHAND_ENV_SOURCES="session"))
+        self.assertNotIn("WAYLAND_DISPLAY", e)
+        self.assertTrue(any(r.startswith("user manager session 2 process") for r in info["rejected"]),
+                        info["rejected"])
+
+    def test_loginctl_source_takes_the_desktop_from_the_compositor(self):
+        self.listen(os.path.join(self.rt, "wayland-0"))      # served by this process: SO_PEERCRED -> us
+        self.gnome_like_sessions()
+        self.process(os.getpid(), {"XDG_CURRENT_DESKTOP": "GNOME", "XDG_SESSION_DESKTOP": "gnome",
+                                   "DESKTOP_SESSION": "gnome", "SECRET": "x"}, name="gnome-shell")
+        info, e, facts = self.recover(dict(self.stripped, STEELHAND_ENV_SOURCES="loginctl"))
+        self.assertEqual((facts["session_type"], facts["desktop"]), ("wayland", "gnome"))
+        self.assertEqual(info["source"], "loginctl/sockets")
+        self.assertEqual(info["recovered"]["XDG_CURRENT_DESKTOP"],
+                         "compositor pid %d (gnome-shell) of wayland-0" % os.getpid())
+        self.assertNotIn("SECRET", e)
 
     def test_socket_only_without_logind(self):
         self.listen(os.path.join(self.rt, "wayland-0"))

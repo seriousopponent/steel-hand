@@ -108,7 +108,7 @@ class StrippedEnvironmentLive(unittest.TestCase):
         print("\nre-parented start used:", re.search(r"session source: ([^)]*\)?)", t).group(1))
 
     def test_doctor_each_non_ancestor_source(self):
-        for src, pat in (("session", r"session source: login session \d+ process"),
+        for src, pat in (("session", r"session source: (login|user manager) session \d+ process"),
                          ("systemd", r"session source: systemd user environment"),
                          ("loginctl", r"session source: loginctl/sockets")):
             with self.subTest(source=src):

@@ -32,8 +32,19 @@ compositor has processed it (wl_display.sync + frame callback, capped) and acks;
 capture the server sends {"t":"show"}.  The helper exits on stdin EOF, on parent death
 (PR_SET_PDEATHSIG + ppid polling) and on {"t":"quit"}.
 
+GNOME Shell (notification backend): a critical banner with Stop would sit over the top centre of
+the screen for as long as the AI works (GNOME never auto-hides critical banners, and auto-hides
+normal ones only after user activity and while the pointer is not on them).  So at the start of a
+control session (and on every state change) the helper shows that banner for
+STEELHAND_INDICATOR_BANNER_S (default 3 s), then closes it and posts the same text with Stop as a
+low-urgency notification: GNOME never shows a banner for low urgency, keeps it in the message tray
+(the clock menu, Stop under the expand arrow) and marks the clock with a dot.  While the banner is
+up the helper answers the server's {"t":"sync"} only when it is gone ({"t":"clear"}), and the server
+neither acts nor captures before that.
+
 Environment: STEELHAND_INDICATOR=auto|0|off|notify, STEELHAND_INDICATOR_IDLE_S (default 8),
-STEELHAND_INDICATOR_COLOR (#rrggbb), STEELHAND_INDICATOR_POSITION=top|bottom.
+STEELHAND_INDICATOR_COLOR (#rrggbb), STEELHAND_INDICATOR_POSITION=top|bottom,
+STEELHAND_INDICATOR_BANNER_S (GNOME notification banner time, default 3, 0 = tray only).
 Only stdlib is imported at module level; cairo / gi are imported lazily.
 """
 from __future__ import annotations
@@ -71,6 +82,9 @@ STARTUP_TIMEOUT_S = 3.0   # server side: wait for the helper's "ready"
 SEND_TIMEOUT_S = 0.25     # server side: a command that cannot be written this fast = stuck helper
 LOG_MAX_BYTES = 1 << 20   # indicator.log is rotated (one .1 generation) beyond this
 NOTIFY_MIN_IDLE_S = 60.0  # notification mode: do not re-pop a critical notification every few seconds
+GNOME_BANNER_S = 3.0      # GNOME Shell: how long the session-start banner stays before it is moved to the tray
+BANNER_SETTLE_S = 0.15    # after closing that banner: let the compositor drop it before the AI acts / captures
+BANNER_WAIT_PAD_S = 2.0   # server side: the banner wait gives up after banner_s + this
 
 # geometry (logical pixels)
 BORDER_T = 22   # strip thickness: crisp core line + inner glow
@@ -115,6 +129,15 @@ def idle_seconds() -> float:
     except ValueError:
         v = IDLE_DEFAULT_S
     return max(1.0, min(3600.0, v)) if math.isfinite(v) else IDLE_DEFAULT_S
+
+
+def banner_seconds() -> float:
+    """GNOME notification mode: seconds the session-start banner stays (0 = straight to the tray)."""
+    try:
+        v = float(os.environ.get("STEELHAND_INDICATOR_BANNER_S", GNOME_BANNER_S))
+    except ValueError:
+        return GNOME_BANNER_S
+    return min(30.0, max(0.0, v)) if math.isfinite(v) else GNOME_BANNER_S
 
 
 def position() -> str:
@@ -927,6 +950,15 @@ class Controller:
             return
         elif t == "show":
             self._show()
+        elif t == "sync":
+            # answered once nothing of ours covers the screen (GNOME: the session-start banner)
+            sid = m.get("id")
+            fn = getattr(self.backend, "when_clear", None)
+            cb = lambda sid=sid: self.emit({"t": "clear", "id": sid})   # noqa: E731
+            if fn is None:
+                cb()
+            else:
+                fn(cb)
         elif t == "quit":
             self.running = False
             return
@@ -2026,13 +2058,17 @@ class GtkOverlay(_GLibLoop):
 
 
 class NotifyIndicator(_GLibLoop):
-    """Desktop notification fallback (no overlay possible).  `bus` may be injected for tests."""
+    """Desktop notification fallback (no overlay possible).  `bus` may be injected for tests.
+
+    On GNOME Shell the notification is a short critical banner (with Stop) at the start of each
+    control session / state change, then a low-urgency copy in the message tray (see the module
+    docstring); ``when_clear`` lets the server wait until that banner is gone."""
     name = "notification"
     min_idle_s = NOTIFY_MIN_IDLE_S
     BUS = "org.freedesktop.Notifications"
     PATH = "/org/freedesktop/Notifications"
 
-    def __init__(self, bus=None):
+    def __init__(self, bus=None, banner_s=None):
         try:
             import gi
             gi.require_version("Gio", "2.0")
@@ -2047,21 +2083,42 @@ class NotifyIndicator(_GLibLoop):
             raise Unavailable("no notification daemon on the session bus: %s" % e)
         self.caps = list(caps)
         self.has_actions = "actions" in self.caps
+        try:
+            self.server_name = str(self._call("GetServerInformation", None)[0])
+        except Exception:  # noqa: BLE001
+            self.server_name = ""
+        self.gnome = self.server_name == "gnome-shell"
+        self.banner_s = banner_seconds() if banner_s is None else banner_s
         self.nid = 0
         self.shown = None
         self.dismissed = None
         self.ctl = None
         self.capture = False
+        self.content = None          # (summary, body, actions) of what is shown
+        self.banner_until = None     # GNOME: the banner is up until then (monotonic), then -> tray
+        self.clear_at = 0.0          # GNOME: nothing of ours covers the screen from then on
+        self._waiters: list = []
         self.bus.signal_subscribe(self.BUS, self.BUS, "ActionInvoked", self.PATH, None, 0, self._on_signal_cb)
         self.bus.signal_subscribe(self.BUS, self.BUS, "NotificationClosed", self.PATH, None, 0, self._on_signal_cb)
 
     def info(self):
-        return {"backend": self.name, "capabilities": self.caps, "stop_action": self.has_actions,
-                "note": "no overlay is possible here; the notification may appear in screenshots"}
+        i = {"backend": self.name, "capabilities": self.caps, "stop_action": self.has_actions,
+             "server": self.server_name,
+             "note": "no overlay is possible here; the notification may appear in screenshots"}
+        if self.gnome:
+            i["banner_gate"] = self.banner_s > 0
+            i["banner_s"] = self.banner_s
+            i["note"] = ("GNOME: a %.0f s banner with Stop at the start of each control session (the AI waits "
+                         "until it is gone), then a low-urgency notification in the message tray (clock menu, "
+                         "Stop under its expand arrow)" % self.banner_s)
+        return i
 
     def _call(self, method, params, timeout=2000):
         r = self.bus.call_sync(self.BUS, self.PATH, self.BUS, method, params, None, 0, timeout, None)
         return r.unpack() if r is not None else ()
+
+    def _now(self):
+        return self.ctl.clock() if self.ctl is not None else time.monotonic()
 
     def _on_signal_cb(self, _conn, _sender, _path, _iface, signal_name, params, *_ud):
         args = params.unpack() if hasattr(params, "unpack") else tuple(params)
@@ -2076,6 +2133,14 @@ class NotifyIndicator(_GLibLoop):
             nid = args[0]
             reason = args[1] if len(args) > 1 else 0
             if nid == self.nid:
+                if self.banner_until is not None:
+                    # the human closed the GNOME banner: it is gone, but keep Stop reachable in the
+                    # tray (a low-urgency copy never pops up a banner)
+                    self.nid = 0
+                    self._to_tray(self._now())
+                    if self.ctl is not None:
+                        self.ctl.update()
+                    return
                 if reason == 2:        # dismissed by the user: don't nag until the state changes
                     self.dismissed = self.shown
                 self.shown = None
@@ -2088,20 +2153,78 @@ class NotifyIndicator(_GLibLoop):
             return ("stopped", m.reason)
         return ("active",)
 
+    # -- GNOME banner gate
+    def is_clear(self, now) -> bool:
+        return self.banner_until is None and now >= self.clear_at
+
+    def when_clear(self, cb):
+        """Call cb() as soon as no banner of ours covers the screen (at once if none does)."""
+        if self.is_clear(self._now()):
+            cb()
+        else:
+            self._waiters.append(cb)
+
+    def _fire_clear(self, now):
+        if self._waiters and self.is_clear(now):
+            w, self._waiters = self._waiters, []
+            for cb in w:
+                cb()
+
+    def next_wake(self, now):
+        if self.banner_until is not None:
+            return max(0.0, self.banner_until - now)
+        if self._waiters:
+            return max(0.0, self.clear_at - now)
+        return None
+
+    def _notify(self, urgency, rid=0):
+        summary, body, actions = self.content
+        GLib = self.GLib
+        hints = {"urgency": GLib.Variant("y", urgency), "resident": GLib.Variant("b", True),
+                 "category": GLib.Variant("s", "device")}
+        params = GLib.Variant("(susssasa{sv}i)", ("Steel Hand", rid, "input-mouse", summary, body,
+                                                  actions, hints, 0))
+        return self._call("Notify", params)[0]
+
+    def _close(self, nid):
+        if nid:
+            try:
+                self._call("CloseNotification", self.GLib.Variant("(u)", (nid,)))
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _to_tray(self, now):
+        """GNOME: drop the banner, re-post the same notification with low urgency (no banner)."""
+        old, self.nid = self.nid, 0
+        self.banner_until = None
+        self.clear_at = now + BANNER_SETTLE_S
+        self._close(old)     # a closed banner vanishes at once (no hide animation)
+        try:
+            self.nid = self._notify(0)
+        except Exception as e:  # noqa: BLE001
+            self.ctl.emit({"t": "error", "msg": "Notify (tray) failed: %s" % e})
+
     def render(self, now):
+        try:
+            self._render(now)
+        finally:
+            self._fire_clear(now)
+
+    def _render(self, now):
         want = self.want()
         if want is None:
             self.dismissed = None   # a new session may notify again
         if want == self.shown:
+            if self.banner_until is not None and now >= self.banner_until:
+                self._to_tray(now)
             return
         GLib = self.GLib
         if want is None:
             if self.nid and self.shown is not None:
-                try:
-                    self._call("CloseNotification", GLib.Variant("(u)", (self.nid,)))
-                except Exception:  # noqa: BLE001
-                    pass
+                self._close(self.nid)
             self.shown, self.dismissed = None, None
+            if self.banner_until is not None:
+                self.banner_until, self.clear_at = None, now + BANNER_SETTLE_S
             return
         if want == self.dismissed:
             return
@@ -2114,19 +2237,28 @@ class NotifyIndicator(_GLibLoop):
             summary = S["notify_stopped"] if want[1] != "env" else S["disabled"]
             body = S["notify_stopped_body"].format(stop=stop) if want[1] != "env" else ""
             actions = []
-        hints = {"urgency": GLib.Variant("y", 2), "resident": GLib.Variant("b", True),
-                 "category": GLib.Variant("s", "device")}
-        params = GLib.Variant("(susssasa{sv}i)", ("Steel Hand", self.nid, "input-mouse", summary, body,
-                                                  actions, hints, 0))
+        self.content = (summary, body, list(actions))
         try:
-            self.nid = self._call("Notify", params)[0]
+            if self.gnome:
+                # a replaced GNOME notification pops its banner again: start afresh, banner first
+                old, self.nid = self.nid, 0
+                self._close(old)
+                if self.banner_s > 0:
+                    self.nid = self._notify(2)
+                    self.banner_until = now + self.banner_s
+                else:
+                    self.nid = self._notify(0)
+                    self.banner_until = None
+            else:
+                self.nid = self._notify(2, self.nid)
             self.shown = want
         except Exception as e:  # noqa: BLE001
             self.ctl.emit({"t": "error", "msg": "Notify failed: %s" % e})
             self.shown = want   # do not retry in a tight loop
+            self.banner_until = None
 
     def hide_for_capture(self, done):
-        done()   # a notification cannot be hidden from a capture without flashing it
+        done()   # a notification cannot be hidden from a capture (the server waits for "clear" first)
 
     def show_after_capture(self):
         pass
@@ -2270,6 +2402,7 @@ class Client:
         self.errors: list = []
         self.events: list = []
         self.last_hide_ms = None
+        self.last_banner_wait_ms = None
         self.hide_stats: list = []
         self._cv = threading.Condition()
         self._ready = False
@@ -2342,7 +2475,7 @@ class Client:
                         if isinstance(boxes, list):
                             self.hitboxes = [b for b in boxes if isinstance(b, list) and len(b) == 4
                                              and all(isinstance(v, (int, float)) for v in b)]
-                    elif t == "hidden":
+                    elif t in ("hidden", "clear"):
                         self._acked.add(m.get("id"))
                     elif t == "error":
                         self.errors.append(str(m.get("msg"))[:300])
@@ -2352,7 +2485,7 @@ class Client:
                         self.events.append(t)
                         del self.events[:-50]
                     self._cv.notify_all()
-                if t not in ("ready", "hitbox", "hidden", "error", "pong") and self.on_event is not None:
+                if t not in ("ready", "hitbox", "hidden", "clear", "error", "pong") and self.on_event is not None:
                     try:
                         self.on_event(t)
                     except Exception:  # noqa: BLE001 - never kill the reader
@@ -2403,6 +2536,48 @@ class Client:
             self.proc.kill()
         except OSError:
             pass
+
+    @property
+    def banner_gate(self) -> bool:
+        """The helper shows a banner that covers the screen for a while (GNOME notification mode)."""
+        return bool(self.info.get("banner_gate"))
+
+    def wait_clear(self, timeout=None, abort=None) -> bool:
+        """Block until no banner of the indicator covers the screen (GNOME: the session-start
+        notification banner), at most ``timeout`` s (default: the helper's banner time + a pad).
+        ``abort()`` returning true ends the wait early (kill switch, cancel).  True = clear.
+        Returns at once for every backend that never covers the screen."""
+        if not self.banner_gate or not self.alive:
+            return True
+        if timeout is None:
+            try:
+                timeout = float(self.info.get("banner_s") or 0) + BANNER_WAIT_PAD_S
+            except (TypeError, ValueError):
+                timeout = GNOME_BANNER_S + BANNER_WAIT_PAD_S
+        with self._cv:
+            self._seq += 1
+            sid = self._seq
+        t0 = time.monotonic()
+        ok = False
+        if self.send({"t": "sync", "id": sid}):
+            deadline = t0 + timeout
+            with self._cv:
+                while sid not in self._acked and not self._dead:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    if abort is not None:
+                        try:
+                            if abort():
+                                break
+                        except Exception:  # noqa: BLE001
+                            pass
+                        left = min(left, 0.05)
+                    self._cv.wait(left)
+                ok = sid in self._acked
+                self._acked.discard(sid)
+        self.last_banner_wait_ms = (time.monotonic() - t0) * 1000.0
+        return ok
 
     @contextlib.contextmanager
     def hidden(self, timeout=HIDE_TIMEOUT_S):
@@ -2537,6 +2712,12 @@ def backend_info() -> dict:
                                   None, None, 0, 1000, None)
                 caps = list(r.unpack()[0])
                 probes[name] = {"ok": True, "capabilities": caps, "stop_action": "actions" in caps}
+                try:
+                    r = bus.call_sync(NotifyIndicator.BUS, NotifyIndicator.PATH, NotifyIndicator.BUS,
+                                      "GetServerInformation", None, None, 0, 1000, None)
+                    probes[name]["server"] = str(r.unpack()[0])
+                except Exception:  # noqa: BLE001
+                    pass
         except Exception as e:  # noqa: BLE001
             probes[name] = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
     info["probes"] = probes
@@ -2548,7 +2729,12 @@ def backend_info() -> dict:
                                        "+ Stop button) is unavailable; install python3-cairo (Debian/Ubuntu: "
                                        "python3-cairo / python3-gi-cairo, Fedora: python3-cairo, Arch: "
                                        "python-cairo)")
-    if chosen == "notify":
+    if chosen == "notify" and probes["notify"].get("server") == "gnome-shell":
+        info["note"] = ("no overlay possible in this session: GNOME shows a %.0f s notification banner with Stop at "
+                        "the start of each control session (the AI waits until it is gone, so it never covers what "
+                        "the AI clicks or sees), then keeps a low-urgency notification with Stop in the message "
+                        "tray (clock menu)" % banner_seconds())
+    elif chosen == "notify":
         info["note"] = ("no overlay possible in this session: a desktop notification is shown instead "
                         "(it may appear in screenshots; Stop is a notification action if the daemon supports actions)")
     elif chosen is None:

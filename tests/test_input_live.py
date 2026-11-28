@@ -298,11 +298,14 @@ class TestInputLive(unittest.TestCase):
         t = self.h.mark()
         self.c.scroll(0.6, 0.6, **kw)
         time.sleep(0.25)
-        evs = self.h.events(t, "scroll")
+        # what GTK widgets act on: X11 also delivers legacy wheel buttons emulated from the
+        # smooth-scroll valuators, flagged as emulated -- widgets ignore those
+        evs = [e for e in self.h.events(t, "scroll") if not e.get("emulated")]
         sx = sum(e.get("dx", 0) for e in evs)
         sy = sum(e.get("dy", 0) for e in evs)
         dirs = sorted({e["direction"] for e in evs})
-        return {"events": len(evs), "sum_dx": round(sx, 3), "sum_dy": round(sy, 3), "dirs": dirs}
+        return {"events": len(evs), "sum_dx": round(sx, 3), "sum_dy": round(sy, 3), "dirs": dirs,
+                "clicks": [e["direction"] for e in evs if e["direction"] != "smooth"]}
 
     def test_04_scroll(self):
         r = {}
@@ -312,6 +315,13 @@ class TestInputLive(unittest.TestCase):
         r["dx=-1"] = self._scroll(dx=-1)
         r["dy=+0.5"] = self._scroll(dy=0.5)
         RESULTS["scroll"] = r
+        if str(self.c.backend_info().get("x11_wheel", "")).startswith("XTEST"):
+            # X11 + uinput: whole notches are XTEST wheel clicks, which GTK counts one by one
+            for k, want in (("dy=+3", ["down"] * 3), ("dy=-2", ["up"] * 2), ("dx=+2", ["right"] * 2),
+                            ("dx=-1", ["left"])):
+                self.assertEqual(r[k]["clicks"], want, (k, r[k]))
+                self.assertEqual(r[k]["events"], len(want), (k, r[k]))
+            return   # half a notch needs the uinput valuators (GTK3 may take it as a baseline only)
         # GTK3-on-Wayland reports smooth deltas of (wl axis value / 10); libinput's
         # default wheel click is 15 degrees, so ONE notch shows up as 1.5 in GTK --
         # the same as a physical wheel click.  Check sign, count and constant ratio.

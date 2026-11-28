@@ -93,6 +93,60 @@ def done(c):
     c.close()
 
 
+class TestX11Wheel(unittest.TestCase):
+    """X11 + uinput: whole wheel notches go out as XTEST wheel buttons.  Through uinput they reach X
+    clients as XI2 smooth-scroll valuators, and GTK3 uses the first valuator event of a device after
+    it entered a window only as a baseline: 3 notches arrived as 2 (Xfce 4.20 / Xorg)."""
+
+    class XW:
+        def __init__(self):
+            self.ev = []
+
+            class XT:
+                @staticmethod
+                def pointer_position():
+                    return (10, 20)
+            self.xt = XT()
+
+        def emit(self, events, syn=True):
+            self.ev.extend(events)
+
+    def make(self, session="x11", xtest=True):
+        c, clock = make()
+        p = mock.patch.object(inp._km, "session_type", return_value=session)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(done, c)
+        c._xw = self.XW() if xtest else None
+        c._xwc = object() if xtest else False
+        return c
+
+    @staticmethod
+    def rel(events):
+        return [(code, val) for ty, code, val in ((e[-3], e[-2], e[-1]) for e in events) if ty == ui.EV_REL]
+
+    def test_whole_notches_use_xtest_wheel_buttons(self):
+        c = self.make()
+        c.scroll(0.5, 0.5, dy=3, instant=True)
+        c.scroll(0.5, 0.5, dx=-2, instant=True)
+        self.assertEqual([(code, v) for code, v in self.rel(c._xw.ev) if code in (ui.REL_WHEEL, ui.REL_HWHEEL)],
+                         [(ui.REL_WHEEL, -1)] * 3 + [(ui.REL_HWHEEL, -1)] * 2)
+        self.assertEqual(self.rel(c._ptr.ev), [])               # nothing through the uinput wheel
+        self.assertTrue(any(ty == ui.EV_ABS for _t, ty, _c, _v in c._ptr.ev))   # the move did use uinput
+
+    def test_fractions_stay_on_the_uinput_wheel(self):
+        c = self.make()
+        c.scroll(0.5, 0.5, dy=0.5, instant=True)
+        self.assertEqual(c._xw.ev, [])
+        self.assertEqual(self.rel(c._ptr.ev), [(ui.REL_WHEEL_HI_RES, -60)])
+
+    def test_wayland_and_missing_xtest_use_uinput(self):
+        for kw in ({"session": "wayland"}, {"xtest": False}):
+            c = self.make(**kw)
+            c.scroll(0.5, 0.5, dy=2, instant=True)
+            self.assertEqual(self.rel(c._ptr.ev), [(ui.REL_WHEEL_HI_RES, -120), (ui.REL_WHEEL, -1)] * 2, kw)
+
+
 class TestPositionProvider(unittest.TestCase):
     def test_glide_starts_at_real_position(self):
         real = {"p": None}

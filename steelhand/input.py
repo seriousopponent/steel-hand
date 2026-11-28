@@ -491,6 +491,9 @@ class InputController:
         self._locator = None          # steelhand._wl.CursorLocator (Wayland)
         self._locator_err: str | None = None
         self._xq = None               # query-only X connection (uinput on X11)
+        self._xwc = None              # XTEST connection for whole wheel notches (uinput on X11), False: none
+        self._xw = None
+        self._xw_why = ""
         self._pos_stats: dict = {"queries": 0, "hits": 0, "skipped_fresh": 0, "last_ms": None,
                                  "method": None, "error": None}
         # click separation: button code -> monotonic time of its last release
@@ -2078,8 +2081,21 @@ class InputController:
             if (dx or dy) and not any(t for _lo, _hi, t in plan):
                 raise InputError(f"scroll amount too small: it rounds to zero wheel steps (the smallest "
                                  f"step is 1/{_ui.HI_RES_PER_NOTCH} notch)")
+            # X11 + uinput: whole notches go through XTEST as core wheel buttons 4-7.  The uinput
+            # wheel reaches X clients as XI2 smooth-scroll valuators, and GTK3 takes the FIRST
+            # valuator event of a device after it entered a window (or after the master switched
+            # slave devices) only as the baseline for later deltas: one notch per axis was lost
+            # (3 notches arrived as 2, Xfce 4.20 / Xorg).  Wheel buttons are counted exactly by
+            # every X client.  Fractions of a notch need the valuators, so they stay on uinput.
+            wheel = dev
+            if (hires and self._backend == "uinput" and _km.session_type() == "x11"
+                    and all(t % _ui.HI_RES_PER_NOTCH == 0 for _lo, _hi, t in plan)):
+                wheel = self._x11_wheel() or dev
             self._glide(nx, ny, instant)
             self._sleep(_MOVE_SETTLE)
+            if wheel is not dev:
+                self._x11_pointer_settled(wheel)
+                dev = wheel
             for axis_lo, axis_hi, total in plan:
                 if not total:
                     continue
@@ -2097,6 +2113,37 @@ class InputController:
                     self._emit(dev, ev)
                     if remaining:
                         self._sleep(_SCROLL_GAP)
+
+    def _x11_wheel(self):
+        """XTEST pointer used for whole wheel notches next to the uinput devices (X11 only), or
+        None when this X server has no XTEST (the uinput wheel is used then)."""
+        if self._xwc is None:
+            from . import xtest
+            try:
+                self._xwc = xtest.XTest(self._display)
+                self._xw = xtest.XTestPointer(self._xwc)
+            except Exception as e:  # noqa: BLE001
+                self._xwc, self._xw = False, None
+                self._xw_why = "%s: %s" % (type(e).__name__, e)
+        return self._xw
+
+    def _x11_pointer_settled(self, wheel, timeout: float = 0.25):
+        """The XTEST buttons act wherever the X server's pointer is NOW, while the glide went
+        through the kernel (uinput -> libinput -> X server): wait until the X server reports the
+        same position twice in a row, so the wheel does not overtake the last motion events."""
+        last = None
+        end = self._clock() + timeout
+        while True:
+            try:
+                pos = wheel.xt.pointer_position()
+            except Exception:  # noqa: BLE001
+                return
+            if pos is not None and pos == last:
+                return
+            last = pos
+            if self._clock() >= end:
+                return
+            self._sleep(0.01)
 
     # -------------------------------------------------------- diagnostics --
     def backend_info(self) -> dict:
@@ -2121,6 +2168,9 @@ class InputController:
                            "ready_method": getattr(dev, "ready_method", None),
                            "picked_up": getattr(dev, "picked_up", None),
                            "ready_after_s": getattr(dev, "ready_after", None)}
+        if self._xwc is not None:
+            d["x11_wheel"] = ("XTEST wheel buttons (whole notches)" if self._xwc else
+                              "uinput wheel valuators (no XTEST: %s)" % self._xw_why)
         if self._last_paste:
             d["last_paste_fallback"] = dict(self._last_paste)
         prov = self._pos_provider
@@ -2236,9 +2286,10 @@ class InputController:
                     except Exception:  # noqa: BLE001
                         pass
                     self._rel = None
-                for attr in ("_xt", "_xq", "_locator"):
+                self._xw = None
+                for attr in ("_xt", "_xq", "_xwc", "_locator"):
                     o = getattr(self, attr)
-                    if o is not None:
+                    if o is not None and o is not False:
                         try:
                             o.close()
                         except Exception:  # noqa: BLE001

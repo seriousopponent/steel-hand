@@ -446,6 +446,51 @@ class OverridesAndSafety(FakeToolsCase):
         self.assertEqual(set(_leftovers()) - before, set())
 
 
+class DoctorProbe(FakeToolsCase):
+    """--doctor captures in a child process that outlives it while a portal request is unanswered
+    (seen on GNOME 51: the dialog was approved after the doctor exited and ~/Pictures/Screenshot.png
+    stayed behind, because the in-process reaper had died with the doctor)."""
+
+    def test_probe_runs_in_a_child_process(self):
+        self.session("wayland", "sway", STEELHAND_SCREENSHOT_BACKEND="custom",
+                     STEELHAND_SCREENSHOT_CMD="/bin/cp %s {file}" % self.png)
+        r = screen.doctor_probe(1000, timeout=60)
+        self.assertNotIn("error", r)
+        self.assertNotEqual(r["pid"], os.getpid())
+        self.assertEqual(r["size"], [64, 48])
+        self.assertEqual((r["shot"]["w"], r["shot"]["h"]), (64, 48))
+        self.assertEqual(r["backend_info"]["active"], "custom")
+        self.assertEqual(r["late_pending"], 0)
+
+    def test_child_reports_at_once_then_waits_for_the_late_answer(self):
+        import json
+        import threading
+        answered = threading.Event()
+        late = threading.Thread(target=answered.wait, daemon=True)   # stands in for a reaper
+        late.start()
+        self.addCleanup(answered.set)
+
+        def timed_out(*_a):
+            screen._late_threads.append(late)
+            raise screen.ScreenError("portal Screenshot timed out after 30s")
+
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        with mock.patch.object(screen, "screen_size", timed_out), mock.patch.object(screen, "_late_threads", []), \
+                mock.patch.object(screen, "_LATE_REPLY_WAIT_S", screen._LATE_REPLY_WAIT_S):
+            child = threading.Thread(target=screen._probe_main, args=(w, 1568), daemon=True)
+            child.start()
+            res = json.loads(os.read(r, 65536).decode())
+            self.assertIn("timed out", res["error"])
+            self.assertEqual(res["late_pending"], 1)
+            self.assertEqual(os.read(r, 10), b"")                    # reported and closed ...
+            self.assertTrue(child.is_alive())                         # ... but still waiting
+            self.assertEqual(screen._LATE_REPLY_WAIT_S, screen._PROBE_LATE_REPLY_WAIT_S)
+            answered.set()
+            child.join(5)
+            self.assertFalse(child.is_alive())
+
+
 class PortalMessages(unittest.TestCase):
     def test_first_call_timeout_is_longer_on_gnome_and_kde_but_bounded(self):
         with mock.patch.object(screen, "_portal_ok_once", False):
