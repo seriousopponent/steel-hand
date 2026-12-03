@@ -1,5 +1,7 @@
 # Steel Hand
 
+![Claude building a small expense table and a pie chart in LibreOffice Calc on a Linux desktop, with the Steel Hand indicator and Stop button at the top of the screen](docs/demo.gif)
+
 Steel Hand is a computer-use MCP server (stdio) for Linux. It lets an AI client see and control
 your real desktop: screenshots, mouse, keyboard, clipboard, windows and application launching.
 While it acts, an on-screen indicator tells you so and gives you a Stop button.

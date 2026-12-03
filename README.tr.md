@@ -1,5 +1,7 @@
 # Steel Hand
 
+![Claude bir Linux masaüstünde LibreOffice Calc'te küçük bir harcama tablosu ve pasta grafik oluşturuyor; ekranın üstünde Steel Hand göstergesi ve Durdur düğmesi görünüyor](docs/demo.gif)
+
 Steel Hand, Linux için bir bilgisayar kullanımı (computer-use) MCP sunucusudur (stdio). Bir yapay
 zekâ istemcisinin gerçek masaüstünüzü görmesini ve denetlemesini sağlar: ekran görüntüsü, fare,
 klavye, pano, pencereler ve uygulama başlatma. Yapay zekâ çalışırken ekranda bir gösterge belirir
