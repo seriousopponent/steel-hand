@@ -95,7 +95,12 @@ class Bridge {
         const w = windows().find(x => String(x.get_id()) === id);
         if (!w)
             return false;
+        const overview = Main.overview.visible;
         Main.activateWindow(w);     // un-minimises and switches workspace when needed
+        // The overview shown at login hides at once inside activateWindow() and then focuses the
+        // topmost window, undoing the activation (seen on GNOME 47): activate once more.
+        if (overview && global.display.focus_window !== w)
+            Main.activateWindow(w);
         return true;
     }
 

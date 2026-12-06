@@ -1225,6 +1225,11 @@ if (!a || a.pid !== PID) { r = {restored: false, why: a ? "active window is not 
 """
 
 
+_KW_PROBE = r"""
+r = {kwin6: workspace.activeWindow !== undefined};
+"""
+
+
 def kwin_focus_guard_wanted(desktop: str | None = None) -> bool:
     """Plasma (KWin) only: other compositors honour keyboard_interactivity none."""
     d = (desktop if desktop is not None else os.environ.get("XDG_CURRENT_DESKTOP", "")).lower()
@@ -1236,7 +1241,7 @@ class KWinFocusGuard:
     back to it after the press (see _KW_RESTORE).  Runs the KWin scripts on worker threads: the
     overlay's event loop never waits for D-Bus.  ``bridge_fn`` -> a deskbridge.KWin (tests: a fake)."""
 
-    def __init__(self, bridge_fn=None, pid: int | None = None, delay: float = 0.05):
+    def __init__(self, bridge_fn=None, pid: int | None = None, delay: float = 0.05, on_restored=None):
         self.bridge_fn = bridge_fn
         self.pid = os.getpid() if pid is None else pid
         self.delay = delay
@@ -1246,6 +1251,22 @@ class KWinFocusGuard:
         self._lock = threading.Lock()
         self._br = None
         self.dead = False
+        self.on_restored = on_restored
+        # does this KWin give the clicked layer surface the keyboard focus?  Measured: 5.27 yes, 6.8 no.
+        # None until probe() answered (no hold before that)
+        self.steals: bool | None = None
+
+    def probe(self, sync: bool = False):
+        def job():
+            br = self._bridge()
+            if br is None:
+                return
+            try:
+                r = br.run(_KW_PROBE)
+            except Exception:  # noqa: BLE001
+                return
+            self.steals = not r.get("kwin6")
+        return self._go(job, sync)
 
     def _bridge(self):
         if self._br is None and not self.dead:
@@ -1291,6 +1312,12 @@ class KWinFocusGuard:
                 self.last = br.run(_KW_RESTORE, {"PID": self.pid, "TARGET": target})
             except Exception as e:  # noqa: BLE001
                 self.last = {"restored": False, "why": str(e)[:200]}
+            finally:
+                if self.on_restored is not None:
+                    try:
+                        self.on_restored()
+                    except Exception:  # noqa: BLE001
+                        pass
         return self._go(job, sync)
 
     @staticmethod
@@ -1342,7 +1369,11 @@ class WlOverlay:
         self.ptr_surf = 0
         self.ptr_xy = (0.0, 0.0)
         self.touch_ids: set = set()
-        self.focus_guard = KWinFocusGuard() if kwin_focus_guard_wanted() else None
+        self.focus_guard = None
+        self.holding = False
+        if kwin_focus_guard_wanted():
+            self.focus_guard = KWinFocusGuard(on_restored=self._focus_back)
+            self.focus_guard.probe()
         self.outputs: dict[int, _Out] = {}
         for name, iface, ver in list(w.global_list):
             if iface == "wl_output":
@@ -1489,6 +1520,21 @@ class WlOverlay:
         bx, by, bw, bh = lay["btn"]
         return bx - 2 <= x <= bx + bw + 2 and by - 2 <= y <= by + bh + 2
 
+    def _focus_back(self):
+        """(guard thread) the focus was handed back after a Stop press: keys may be released now."""
+        if self.focus_guard is not None and self.focus_guard.steals and self.ctl is not None:
+            self.ctl.emit({"t": "focus_back"})
+
+    def _hold(self, on: bool):
+        """Tell the server to start no new key stroke while the human's pointer is on the Stop button --
+        only where a press there takes the keyboard focus (KWin 5.27)."""
+        fg = getattr(self, "focus_guard", None)
+        if on and (fg is None or not fg.steals or self.ctl.model.phase == STOPPED):
+            return                 # (stopped: nothing to protect; after Resume no hold until it re-enters)
+        if bool(on) != getattr(self, "holding", False):
+            self.holding = bool(on)
+            self.ctl.emit({"t": "hold_on" if on else "hold_off"})
+
     def _on_ptr(self, op, body):
         if op == 0:  # enter(serial, surface, x, y)
             serial, sid, fx, fy = struct.unpack_from("<IIii", body)
@@ -1501,10 +1547,12 @@ class WlOverlay:
                 fg = getattr(self, "focus_guard", None)
                 if fg is not None:
                     fg.remember(time.monotonic())
+                self._hold(True)       # (the banner's input region is the button only)
         elif op == 1:  # leave
             if self._banner_of(self.ptr_surf):
                 self.ctl.on_hover(False)
                 self.ctl.on_release()
+            self._hold(False)
             self.ptr_surf = 0
         elif op == 2:  # motion(time, x, y)
             _t, fx, fy = struct.unpack_from("<Iii", body)
@@ -1521,6 +1569,8 @@ class WlOverlay:
             if s and btn == 0x110:  # BTN_LEFT
                 if state == 1 and self._in_btn(s, *self.ptr_xy):
                     self.ctl.on_press()
+                    if self.ctl.model.phase == STOPPED:
+                        self._hold(False)          # stopped now: the server aborts; no hold after Resume
                     fg = getattr(self, "focus_guard", None)
                     if fg is not None:
                         fg.restore()
@@ -1622,6 +1672,8 @@ class WlOverlay:
 
     def _destroy_surf(self, s):
         w = self.w
+        if s.role == "banner" and getattr(self, "ptr_surf", 0) == s.sid:
+            self._hold(False)                  # no leave event may come for a destroyed surface
         for oid in (s.sid, s.lsid, s.fs):
             self.h.pop(oid, None)
         try:
@@ -2653,6 +2705,11 @@ class Client:
             with self._cv:
                 self._dead = True
                 self._cv.notify_all()
+            if self.on_event is not None:
+                try:
+                    self.on_event("helper_gone")     # e.g. drop a hover hold the helper can no longer end
+                except Exception:  # noqa: BLE001
+                    pass
 
     def send(self, obj, timeout=SEND_TIMEOUT_S) -> bool:
         """Write one command without ever blocking for long: the pipe is non-blocking; if the

@@ -42,9 +42,10 @@ class InputError(Exception):
 class TypeIncomplete(InputError):
     steelhand_incomplete = True
 
-    def __init__(self, msg, done, total, stopped_at, failed, pastes):
+    def __init__(self, msg, done, total, stopped_at, failed, pastes, reason="paste_limit"):
         super().__init__(msg)
         self.done, self.total, self.stopped_at, self.failed, self.pastes = done, total, stopped_at, failed, pastes
+        self.reason = reason
 
 
 class InputAborted(InputError):
@@ -146,6 +147,9 @@ class InputController:
         _fail("type_text")
         if os.environ.get("STEELHAND_FAKE_TYPE_INCOMPLETE"):
             _rec("type_text_incomplete", len(text))
+            if os.environ["STEELHAND_FAKE_TYPE_INCOMPLETE"] == "hover":
+                raise TypeIncomplete("hover hold", done=7, total=len(text), stopped_at=7, failed=[], pastes=0,
+                                     reason="hover_hold")
             raise TypeIncomplete("paste limit", done=7, total=len(text), stopped_at=9, failed=[], pastes=20)
         ms = float(os.environ.get("STEELHAND_FAKE_TYPE_MS", "0") or 0)
         if ms:

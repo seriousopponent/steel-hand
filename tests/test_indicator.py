@@ -620,6 +620,89 @@ class TestKWinFocusGuard(unittest.TestCase):
         self.assertEqual(ctl.model.phase, ind.STOPPED)
 
 
+class TestKWinHoverHold(unittest.TestCase):
+    """KWin 5.27: the server must start no new key stroke while the human's pointer is on Stop, and
+    release held keys only after the focus came back.  Other compositors: no hold at all."""
+
+    def overlay(self, steals):
+        import struct
+        self.st = struct
+        out = []
+        ctl = ind.Controller(out_fd=os.open(os.devnull, os.O_WRONLY),
+                             stop_path=os.path.join(tempfile.mkdtemp(prefix="sh-hold-"), "STOP"), lng="en")
+        ctl.emit = lambda obj: out.append(obj) or True
+        ov = object.__new__(ind.WlOverlay)
+        ov.ctl, ov.cdev, ov.ptr_surf, ov.ptr_xy, ov.touch_ids = ctl, 0, 0, (0.0, 0.0), set()
+        o = ind._Out(1, 10, 4)
+        o.lay = ind.banner_layout(400, 40, 1829)
+        b = ind._Surf("banner", o)
+        b.sid = 77
+        o.surfs["banner"] = b
+        ov.outputs = {1: o}
+        ov.holding = False
+        ov.focus_guard = mock.Mock(steals=steals)
+        self.out, self.lay, self.b = out, o.lay, b
+        ctl.handle({"t": "action", "kind": "type"})
+        return ov
+
+    def enter(self, ov):
+        bx, by, _bw, _bh = self.lay["btn"]
+        ov._on_ptr(0, self.st.pack("<IIii", 1, 77, (bx + 5) * 256, (by + 5) * 256))
+
+    def ts(self):
+        return [m["t"] for m in self.out if m["t"] in ("hold_on", "hold_off", "focus_back", "user_stop")]
+
+    def test_hover_holds_and_leaving_releases(self):
+        ov = self.overlay(True)
+        self.enter(ov)
+        ov._on_ptr(1, self.st.pack("<II", 2, 77))                  # leave without a press
+        self.assertEqual(self.ts(), ["hold_on", "hold_off"])
+
+    def test_press_stops_and_focus_back_is_reported(self):
+        ov = self.overlay(True)
+        self.enter(ov)
+        ov._on_ptr(3, self.st.pack("<IIII", 3, 0, 0x110, 1))
+        ov._focus_back()                                         # (the guard's restore finished)
+        self.assertEqual(self.ts(), ["hold_on", "user_stop", "hold_off", "focus_back"])
+        # the red banner (re)entered while stopped, and after Resume while the pointer rests: no hold
+        self.enter(ov)
+        self.assertEqual(self.ts().count("hold_on"), 1)
+
+    def test_destroyed_banner_under_the_pointer_releases_the_hold(self):
+        ov = self.overlay(True)
+        self.enter(ov)
+        ov.w = mock.Mock()
+        ov.h = {}
+        ov._destroy_surf(self.b)
+        self.assertEqual(self.ts(), ["hold_on", "hold_off"])
+
+    def test_no_hold_where_the_press_does_not_take_the_focus(self):
+        for steals in (False, None):                             # KWin 6 / not probed yet
+            ov = self.overlay(steals)
+            self.enter(ov)
+            ov._on_ptr(3, self.st.pack("<IIII", 3, 0, 0x110, 1))
+            ov._focus_back()
+            ov._on_ptr(1, self.st.pack("<II", 4, 77))
+            self.assertEqual(self.ts(), ["user_stop"], steals)
+
+    def test_probe_tells_kwin5_from_kwin6(self):
+        for kwin6, steals in ((False, True), (True, False)):
+            br = mock.Mock()
+            br.run.return_value = {"kwin6": kwin6}
+            g = ind.KWinFocusGuard(bridge_fn=lambda b=br: b, pid=1, delay=0)
+            g.probe(sync=True)
+            self.assertIs(g.steals, steals)
+            self.assertIs(br.run.call_args[0][0], ind._KW_PROBE)
+
+    def test_restore_reports_back_even_when_kwin_fails(self):
+        br = mock.Mock()
+        br.run.side_effect = RuntimeError("bus gone")
+        seen = []
+        g = ind.KWinFocusGuard(bridge_fn=lambda: br, pid=1, delay=0, on_restored=lambda: seen.append(1))
+        g.restore(sync=True)
+        self.assertEqual(seen, [1])
+
+
 class TestWaylandPointerDecode(unittest.TestCase):
     """The human's Stop click arrives as wl_pointer / wl_touch events on the banner surface."""
 
@@ -899,6 +982,18 @@ class TestHelperProcess(unittest.TestCase):
         self.assertEqual(got[0][0], "user_stop")
         self.assertLess(got[0][1] - t0, 0.05 + 0.1)          # Stop click -> server notified < 100 ms
         self.assertTrue(os.path.exists(os.path.join(self.home, "STOP")))
+
+    def test_helper_exit_is_reported(self):
+        got = []
+        c = ind.Client(backend="fake", stop_path=os.path.join(self.home, "STOP"),
+                       env=_helper_env(self.home), on_event=got.append)
+        self.addCleanup(c.close)
+        self.assertTrue(c.start(), c.errors)
+        c.close()
+        end = time.monotonic() + 3
+        while "helper_gone" not in got and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertIn("helper_gone", got)
 
     def test_stop_file_env_override(self):
         with mock.patch.dict(os.environ, {"STEELHAND_STOP_FILE": "~/x/MYSTOP"}):

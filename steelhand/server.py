@@ -191,6 +191,9 @@ def _inp():
         if callable(hook):
             # the kill switch, a client cancel, stdin EOF and the call budget interrupt running actions
             hook(abort_requested)
+        hook = getattr(ctl, "set_hover_hooks", None)
+        if callable(hook):
+            hook(hold=_hover_hold, release_ok=_focus_back_wait)
         _INPUT = ctl
     return _INPUT
 
@@ -484,8 +487,37 @@ def stop_requested():
     return v
 
 
+# Plasma 5.27 Wayland (KWin gives the Stop button the keyboard focus on the press): while the human's
+# pointer is on the button no new key stroke starts ("hold_on" / "hold_off"), and after a Stop press
+# keys still held are released only once the focus is back in the user's window ("focus_back").
+_HOVER = {"on": False, "seen": False, "stop_t": None, "back": threading.Event()}
+
+
+def _hover_hold():
+    return _HOVER["on"]
+
+
+def _focus_back_wait(timeout):
+    """Block (bounded) until the indicator says the user's window has the keyboard focus again after
+    a Stop press -- only where the indicator reported holds (KWin 5.27) and a press happened."""
+    st = _HOVER["stop_t"]
+    if not _HOVER["seen"] or st is None or time.monotonic() - st > 5.0:
+        return
+    _HOVER["back"].wait(timeout)
+
+
 def _on_indicator_event(t):
     """Called from the indicator reader thread."""
+    if t == "hold_on":
+        _HOVER["seen"] = True
+        _HOVER["on"] = True
+    elif t in ("hold_off", "helper_gone"):
+        _HOVER["on"] = False
+    elif t == "focus_back":
+        _HOVER["back"].set()
+    if t == "user_stop" and _HOVER["seen"]:
+        _HOVER["back"].clear()
+        _HOVER["stop_t"] = time.monotonic()
     if t == "user_stop":
         _latch_set()                       # fail closed: holds even if no file can be written
         if not _file_exists(stop_file()):
@@ -999,6 +1031,13 @@ def _a_type(a):
         if getattr(e, "steelhand_incomplete", False):
             done, total = getattr(e, "done", 0), getattr(e, "total", len(t))
             at = getattr(e, "stopped_at", done)
+            if getattr(e, "reason", "") == "hover_hold":
+                raise ActionError(
+                    f"Typing stopped early: {done} of {total} characters were typed; the remaining {total - at} "
+                    f"characters (from position {at}, 0-based) were NOT typed. The human's pointer has rested on "
+                    "Steel Hand's Stop button for several seconds, and on this desktop a key pressed at the moment "
+                    "they click Stop would reach the wrong window, so no further keys were sent. Ask the human "
+                    "whether to continue, then type the rest once the pointer is away from the Stop button.") from None
             raise ActionError(
                 f"Typing stopped early: {done} of {total} characters were typed; the remaining {total - at} "
                 f"characters (from position {at}, 0-based) were NOT typed. This text needs more than "

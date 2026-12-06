@@ -132,7 +132,7 @@ have not been run on a real desktop of that kind.
 |---|---|---|---|---|
 | COSMIC (Wayland), Pop!_OS 24.04 | uinput | portal, cosmic-screenshot, grim | list and focus | verified (live) |
 | X11, tested in a nested Xwayland server | XTEST | native Xlib | list (EWMH / XQueryTree) | verified in the nested X server: native screenshot, window list, clipboard, XTEST input |
-| GNOME (Wayland) | uinput | portal, gnome-screenshot, gnome-shell | list and focus with the optional GNOME Shell extension (`./install.sh --gnome-extension`); not available without it | verified in a full Fedora 45 session (GNOME Shell / Mutter 51, headless VM): portal screenshot after GNOME's one-time "Allow apps to take screenshots" dialog (until it is answered the first call times out after 30 s), pointer within 0.5 screenshot px, clicks, scroll, drag, typing with tr and us+de (active layout from GNOME input sources), clipboard, notification with a working Stop action, kill switch; with the extension: window list, focus (also un-minimises) and the real cursor position on 1 and 3 monitors; also in a full GNOME 46 session (Ubuntu 24.04) with the extension, three monitors; the extension was run on 46 and 51, 47 to 50 are declared but not run |
+| GNOME (Wayland) | uinput | portal, gnome-screenshot, gnome-shell | list and focus with the optional GNOME Shell extension (`./install.sh --gnome-extension`); not available without it | verified in a full Fedora 45 session (GNOME Shell / Mutter 51, headless VM): portal screenshot after GNOME's one-time "Allow apps to take screenshots" dialog (until it is answered the first call times out after 30 s), pointer within 0.5 screenshot px, clicks, scroll, drag, typing with tr and us+de (active layout from GNOME input sources), clipboard, notification with a working Stop action, kill switch; with the extension: window list, focus (also un-minimises) and the real cursor position on 1 and 3 monitors; also in a full GNOME 46 session (Ubuntu 24.04) with the extension, three monitors; the extension was run on GNOME 46 to 51 (Ubuntu 24.04 and the Fedora 41 to 45 live images): window list, focus by id and by query (also right after login, while the overview is showing), un-minimise, cursor position and the notification's Stop action |
 | KDE Plasma (Wayland) | uinput | portal, spectacle, grim | list and focus through KWin scripting (nothing is installed; each script is unloaded after use) | verified in a full Fedora 45 session (Plasma / KWin 6.8.1, VM): portal and spectacle screenshots, pointer within 0.5 px, tr+us typing (active layout from KDE D-Bus), clipboard via data-control, overlay with Stop (a human click halted typing in 17 ms), PyQt6 test window, window list, focus by query and by id (also un-minimises), real cursor position within 0.7 px on 1 and 3 monitors; the same on Plasma 5.27.5 (Debian 12) as a full Wayland session, where clicking Stop briefly activates the indicator and focus is handed straight back; also on KWin 5.27 running nested |
 | wlroots: sway, Hyprland, river, labwc, Wayfire, niri | uinput | grim, portal | list (`ext_foreign_toplevel_list_v1` or wlr foreign-toplevel); focus via wlr foreign-toplevel `activate` (un-minimises first) | everything (screenshot, input at scale 1 and 1.5, typing with us/tr/de keymaps, clipboard, window list and focus, overlay and Stop button) verified on real sway, labwc and Wayfire 0.8 running nested (Ubuntu noble packages), including two-output layouts (side by side, stacked, scales 1 and 1.5, rotated, negative and offset origin); also verified in full sessions in VMs: Sway 1.12 (Fedora spin, three monitors) and labwc 0.20; LXQt on Miriway (screenshots through the built-in `ext-image-copy-capture` path, no grim needed); Hyprland 0.57 (three monitors, real cursor position), niri 26.04 (three monitors; needs a GPU render node; no real cursor position) and river-classic 0.3.18 (two and three monitors; calibration windows are placed per output with `riverctl focus-output`) on Arch; river 0.5 needs a separate window-manager program and was run for doctor and screenshot only |
 | X11 on real desktops (GNOME, KDE, Xfce, Cinnamon, MATE, LXQt, i3, ...) | uinput, or XTEST fallback | native Xlib, import, scrot, maim, xfce4-screenshooter, portal | list and focus (EWMH) | verified on Fedora 45 Xfce 4.20 / Xorg 21.1 with LightDM (VM): native screenshot, uinput and XTEST pointer and typing (tr+us), window list and focus by id, clipboard up to 1.6 MB, overlay with Stop, start from a stripped environment; the same on MATE and Cinnamon (Fedora 45 spins, Turkish layout, three monitors, Stop); Plasma 5.27.5 on X11 (Debian 12), GNOME 46 on Xorg (Ubuntu 24.04), i3 4.25 and Openbox 3.6 started with startx, each with three monitors and Stop; other X11 desktops and window managers have not been run |
@@ -143,7 +143,7 @@ normal apps no window list, no focus call and no cursor position (`org.gnome.She
 `extensions/gnome/` adds exactly these three things: `./install.sh --gnome-extension`, then log out
 and back in. It is never installed on its own, exports four D-Bus methods (version, window list,
 activate by id, pointer position) and nothing else, and is off on the lock screen. Declared for
-GNOME 46 to 51, run on 51 only. Without it a pointer glide starts from the last position the AI moved
+GNOME 46 to 51 and run on each of them in virtual machines. Without it a pointer glide starts from the last position the AI moved
 to (if you moved the mouse meanwhile, the first step jumps back to that point).
 
 Reading the real cursor position: X11 uses `XQueryPointer`; on Wayland an
@@ -475,13 +475,14 @@ input and prints `RESULT: OK` or `PROBLEMS FOUND`:
   Plasma 6.8.1, Xfce 4.20, MATE and Cinnamon on Xorg, Sway 1.12, labwc 0.20 and LXQt on Miriway (see
   the table). Also run: Plasma 5.27.5 on X11 and Wayland (Debian 12), GNOME 46 on Xorg and Wayland (Ubuntu
   24.04), Hyprland, niri, river-classic, i3 and Openbox (Arch). GNOME 51 and Plasma 6.8 were also run at
-  scale 1.25, 2.0 and mixed 2.0 + 1.0. Not run: real GNOME, KDE or X11 hardware, GNOME 43 and GNOME 47 to 50. The whole nested real-input suite (sway, labwc, Wayfire, KWin, gnome-shell, Mutter,
+  scale 1.25, 2.0 and mixed 2.0 + 1.0. The GNOME Shell extension was also run on GNOME 47 to 50 (Fedora 41 to 44). Not run: real GNOME, KDE or X11 hardware and GNOME 43. The whole nested real-input suite (sway, labwc, Wayfire, KWin, gnome-shell, Mutter,
   Weston; 374 tests, 25 more skipped where a nested session has no screenshot backend) last passed
   on the current code with the host desktop idle; it cannot run while the host is in use.
 - Clients: used end to end from Claude Code and from inside Claude Desktop (screenshot, window
   list and focus, click, typing, clipboard, `expect_window`, focus warning, a pointer move across
-  two monitors). From the ChatGPT desktop app (Codex) only one call was exercised: it started the server and
-  took a screenshot of both monitors; input actions have not been driven from that client.
+  two monitors). From the ChatGPT desktop app (Codex) one short task was run: it took a screenshot, opened a
+  text editor, clicked in it and typed a sentence, which appeared as typed. Scrolling, dragging, the
+  clipboard and the window tools have not been driven from that client.
 - GNOME on Wayland: notification instead of overlay; window list, `focus_window` and the real cursor
   position only with the optional extension. `focus_window` is implemented for X11 window managers,
   COSMIC, KDE Plasma (KWin scripting), GNOME with the extension and wlroots compositors that offer
@@ -512,9 +513,11 @@ input and prints `RESULT: OK` or `PROBLEMS FOUND`:
 - On Plasma, KScreen's "new display" popup can cover a calibration point for a few seconds after a
   monitor is added; such a point is skipped only when the session itself confirms the pointer landed
   there. A calibration started while a monitor is still being added reports that the layout changed
-  and is retried once. A failed calibration refuses pointer actions, it never clicks in the wrong place.
-- On Plasma 5.27 Wayland clicking Stop briefly activates the indicator (KWin 5.27); keyboard focus is
-  handed back at once, but a keystroke in flight at that moment can be lost.
+  and is retried once. Xfce places a newly connected monitor as an overlapping clone at the top left; a verification point that lands in the overlap is measured there. A failed calibration refuses pointer actions, it never clicks in the wrong place.
+- On Plasma 5.27 Wayland clicking Stop moves the keyboard focus to the indicator (KWin 5.27). While
+  your pointer rests on Stop, Steel Hand starts no new key press, and keys it was holding are released
+  only after the focus is back in your window. If the pointer stays there for 8 seconds, the typing
+  call ends and reports how many characters were typed.
 - Flatpak and Snap sandboxes are detected but not specially supported.
 - Screenshots cover the whole desktop; there is no per-window capture. Screenshot and zoom still
   work while the kill switch is engaged.

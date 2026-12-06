@@ -396,6 +396,109 @@ class TestAbort(unittest.TestCase):
         self.assertEqual(self.balanced(c._kbd), {})  # no key left down
         done(c)
 
+    # -- Plasma 5.27 Wayland: KWin gives the Stop button the keyboard focus on the press
+    def test_no_new_stroke_while_the_human_hovers_over_stop(self):
+        hover = {"on": False}
+        stop = {"on": False}
+        c, clock = make(abort_check=lambda: stop["on"])
+        c.set_hover_hooks(hold=lambda: hover["on"])
+        orig = c._type_stroke
+        n = {"strokes": 0, "t_on": None}
+
+        def stroke(ks, delay, kmap):
+            orig(ks, delay, kmap)
+            n["strokes"] += 1
+            if n["strokes"] == 5:
+                hover["on"], n["t_on"] = True, clock.t      # pointer reaches the Stop button
+        c._type_stroke = stroke
+        real_sleep = clock.sleep
+
+        def sleep(dt):
+            real_sleep(dt)
+            if n["t_on"] is not None and clock.t - n["t_on"] > 0.3:
+                stop["on"] = True                           # ... and the human clicks it 0.3 s later
+        c._raw_sleep = sleep
+        with self.assertRaises(InputAborted) as cm:
+            c.type_text("abcdefghij")
+        self.assertEqual(cm.exception.done, 5)              # exact: nothing after the hover started
+        downs = [code for _t, ty, code, v in c._kbd.ev if ty == ui.EV_KEY and v == 1]
+        self.assertEqual(len(downs), 5)
+        self.assertEqual(self.balanced(c._kbd), {})
+        presses_after = [t for t, ty, code, v in c._kbd.ev if ty == ui.EV_KEY and v == 1 and t > n["t_on"]]
+        self.assertEqual(presses_after, [])
+        done(c)
+
+    def test_hover_that_leaves_without_a_press_only_pauses(self):
+        hover = {"on": False, "n": 0}
+        c, clock = make()
+        c.set_hover_hooks(hold=lambda: hover["on"])
+        orig = c._type_stroke
+
+        def stroke(ks, delay, kmap):
+            orig(ks, delay, kmap)
+            hover["n"] += 1
+            if hover["n"] == 2:
+                hover["on"] = True
+        c._type_stroke = stroke
+        real_sleep = clock.sleep
+        t0 = {"t": None}
+
+        def sleep(dt):
+            real_sleep(dt)
+            if hover["on"]:
+                t0["t"] = t0["t"] or clock.t
+                if clock.t - t0["t"] > 0.5:
+                    hover["on"] = False                    # the pointer moves on
+        c._raw_sleep = sleep
+        self.assertEqual(c.type_text("abcd"), [])
+        self.assertEqual(len([1 for _t, ty, code, v in c._kbd.ev if ty == ui.EV_KEY and v == 1]), 4)
+        done(c)
+
+    def test_a_parked_pointer_does_not_hang_the_call(self):
+        c, clock = make()
+        c.set_hover_hooks(hold=lambda: True)
+        with self.assertRaises(inp.TypeIncomplete) as cm:
+            c.type_text("abc")
+        self.assertIn("Stop button", str(cm.exception))
+        self.assertEqual((cm.exception.done, cm.exception.total, cm.exception.reason), (0, 3, "hover_hold"))
+        self.assertLess(clock.t - 1000.0, inp.HOVER_HOLD_MAX_S + 0.5)
+        with self.assertRaises(inp.HoverHoldTimeout):
+            c.key("ctrl+a")
+        self.assertEqual([e for e in c._kbd.ev if e[1] == ui.EV_KEY and e[3] == 1], [])
+        done(c)
+
+    def test_a_stroke_already_begun_is_finished(self):
+        hover = {"on": False}
+        c, clock = make()
+        c.set_hover_hooks(hold=lambda: hover["on"])
+        orig = c._press
+
+        def press(code):
+            orig(code)
+            hover["on"] = True                             # the hover starts right after shift went down
+        c._press = press
+        c._raw_sleep = clock.sleep
+        c.key("shift+a")
+        # shift and a both went down and came up: the stroke was not cut in half
+        ev = [(code, v) for _t, ty, code, v in c._kbd.ev if ty == ui.EV_KEY]
+        self.assertEqual([v for _c, v in ev], [1, 1, 0, 0])
+        self.assertEqual(self.balanced(c._kbd), {})
+        c._press = orig
+        with self.assertRaises(inp.HoverHoldTimeout):     # ... but the next one waits
+            c.key("b")
+        done(c)
+
+    def test_release_after_stop_waits_for_the_focus_to_come_back(self):
+        waits = []
+        c, clock = make()
+        c.set_hover_hooks(release_ok=lambda timeout: waits.append(timeout))
+        c.key_down("shift")
+        c.release_all()
+        self.assertEqual(waits, [inp.RELEASE_WAIT_MAX_S])
+        c.release_all()                                    # nothing held: no wait
+        self.assertEqual(len(waits), 1)
+        done(c)
+
     def test_abort_check_is_rate_limited(self):
         calls = []
         c, clock = make(abort_check=lambda: calls.append(clock.t) and False)

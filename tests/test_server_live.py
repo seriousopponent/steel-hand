@@ -302,6 +302,9 @@ class TestServerLive(unittest.TestCase):
             self.skipTest("the indicator here is a desktop notification, not the overlay")
         x0, y0, x1, y1 = self.stop_box()
         bx, by = (x0 + x1) / 2, (y0 + y1) / 2
+        # the human's pointer starts away from the banner (an earlier run left it on Stop: on KWin 5.27
+        # no key stroke starts while it rests there)
+        self.human_to(bx, min(self.H - 1, by + 300))
         self.h.cmd("clear")
         self.h.cmd("focus-text")
         time.sleep(0.3)

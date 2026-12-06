@@ -1346,6 +1346,18 @@ class TestVerifyObservation(unittest.TestCase):
         self.assertEqual(cal.settled_events(lambda t: [], 0.0, clock=lambda: clock["t"], sleep=sleep), [])
         self.assertLessEqual(clock["t"], cal.VERIFY_MAX_S + 0.02)
 
+    def test_landing_on_an_overlapping_monitor_is_measured(self):
+        # measured on Xfce 4.20: a hot-plugged 1608x1200 display cloned at +0+0 over 1920x1080; the
+        # Virtual-2 calibration window lies above Virtual-1's, so every Virtual-1 aim "landed on"
+        # Virtual-2 at the right spot (got == aim), and verification failed 4 of 4 times
+        rects = [(0.0, 0.0, 1920.0, 1080.0), (0.0, 0.0, 1608.0, 1200.0)]
+        self.assertEqual(cal.landing_error_px(0, 1, (576.0, 432.0), (576.01, 432.0), rects), 0.01)
+        self.assertEqual(cal.landing_error_px(0, 0, (576.0, 432.0), (577.0, 432.0), rects), 1.0)
+        # outside the other monitor (no overlap there): a landing on the wrong monitor stays a miss
+        self.assertIsNone(cal.landing_error_px(0, 1, (1700.0, 432.0), (1600.0, 432.0), rects))
+        side = [(0.0, 0.0, 1920.0, 1080.0), (1920.0, 0.0, 1280.0, 1024.0)]
+        self.assertIsNone(cal.landing_error_px(0, 1, (576.0, 432.0), (2000.0, 432.0), side))
+
     def rec(self, **kw):
         r = {"monitor": "Virtual-1", "aim_px": [576.0, 432.0], "landed_on": "Virtual-1",
              "got_px": [1507.7, 603.59], "error_px": 947.37, "events": 34, "last_event_ms": -150.6,

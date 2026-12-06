@@ -809,6 +809,20 @@ def covered_landing(rec: dict) -> bool:
     return math.hypot(real[0] - aim[0], real[1] - aim[1]) <= MAX_VERIFY_PX
 
 
+def landing_error_px(k: int, idx: int, aim, got, pixel_rects) -> float | None:
+    """Error (screenshot px) of a verification landing aimed at monitor ``k`` whose motion event came
+    from the calibration window on monitor ``idx`` (``got`` already in screenshot px), or None for a
+    landing on another monitor.  Monitors may overlap (Xfce turns a hot-plugged display into a
+    clone at +0+0, e.g. 1920x1080 and 1608x1200 both at the origin): there the topmost of the
+    calibration windows sees the motion, and a landing on a monitor that also contains the aim is
+    the same place on screen, not a miss."""
+    if idx != k:
+        x, y, w, h = pixel_rects[idx]
+        if not (x <= aim[0] < x + w and y <= aim[1] < y + h):
+            return None
+    return round(math.hypot(got[0] - aim[0], got[1] - aim[1]), 3)
+
+
 def verify_retry_due(rec: dict) -> bool:
     """A verification landing that is to be measured once more before it counts as a miss: it was
     observed, on the wrong monitor or more than MAX_VERIFY_PX off, and the move itself did not fail.
@@ -1378,7 +1392,7 @@ def _run(points, timeout, write, path, stopped, auto, verify) -> dict:
             got = (qx[0] + (gx - lx0) / lw * qx[2], qx[1] + (gy - ly0) / lh * qx[3])
             rec["landed_on"] = mons[idx]["name"]
             rec["got_px"] = [round(got[0], 2), round(got[1], 2)]
-            rec["error_px"] = round(math.hypot(got[0] - tx, got[1] - ty), 3) if idx == k else None
+            rec["error_px"] = landing_error_px(k, idx, (tx, ty), got, [m["pixel"] for m in cal.monitors])
             det = ctl._active_detail()
             if det is not None:
                 rec["locator_px"] = [round(det[1][0] * cal.image[0], 1), round(det[1][1] * cal.image[1], 1)]

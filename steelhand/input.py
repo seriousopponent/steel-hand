@@ -83,7 +83,9 @@ class InputError(Exception):
 
 
 class TypeIncomplete(InputError):
-    """type_text stopped before the end because the per-call paste-fallback limit was hit.
+    """type_text stopped before the end: the per-call paste-fallback limit was hit
+    (``reason`` "paste_limit"), or new key presses were held back too long because the human's
+    pointer rested on the Stop button (``reason`` "hover_hold", see HoverHoldTimeout).
 
     ``done``: characters delivered; ``total``: requested (after CRLF -> LF);
     ``stopped_at``: index of the first character NOT attempted; ``failed``: characters
@@ -91,10 +93,16 @@ class TypeIncomplete(InputError):
     steelhand_incomplete = True
 
     def __init__(self, msg: str, done: int, total: int, stopped_at: int, failed: list,
-                 pastes: int):
+                 pastes: int, reason: str = "paste_limit"):
         super().__init__(msg)
         self.done, self.total, self.stopped_at, self.failed, self.pastes = (
             done, total, stopped_at, list(failed), pastes)
+        self.reason = reason
+
+
+class HoverHoldTimeout(InputError):
+    """New key presses were held back (the human's pointer rested on the indicator's Stop button,
+    see InputController.set_hover_hooks) for longer than HOVER_HOLD_MAX_S."""
 
 
 class InputAborted(InputError):
@@ -116,6 +124,8 @@ _PRESS_HOLD = 0.035        # button held down per click
 _INTER_CLICK = 0.07        # between clicks of a double/triple click (well < 400 ms)
 _KEY_GAP = 0.012           # between key events of a combo
 _KEY_HOLD_MAX = 0.03       # never hold a typed key longer (repeat delay is >= 200 ms)
+HOVER_HOLD_MAX_S = 8.0     # longest pause of new key presses while the human hovers over Stop
+RELEASE_WAIT_MAX_S = 1.0   # longest wait for the user's window to get the focus back before releasing
 _SCROLL_GAP = 0.025        # between wheel notches
 _PRIME_GAP = 0.012         # after the 1/120-notch lead-in wheel event (see _prime_valuator)
 _LOCATOR_RETRY_S = 30.0    # an unavailable cursor query is tried again after this long (extension enabled)
@@ -486,6 +496,8 @@ class InputController:
         self.keyboard_settle: dict | None = None    # X11: wait for the new keyboard's layouts
         self._keys_down: list[int] = []
         self._held_names: dict[str, int] = {}
+        self._hover_hold = None        # fn() -> True while new key presses must wait (see set_hover_hooks)
+        self._release_ok = None        # fn(timeout) -> blocks until a key release reaches the user's window
         self._buttons_down: set[int] = set()
         self._pos: tuple[float, float] | None = None
         self._last_abs: tuple[int, int] | None = None
@@ -533,6 +545,16 @@ class InputController:
         """fn() -> truthy when the human engaged the kill switch (cheap, polled ~every 20 ms)."""
         self._abort_check = fn
         self._abort_next = 0.0
+
+    def set_hover_hooks(self, hold=None, release_ok=None) -> None:
+        """Plasma 5.27 Wayland: KWin gives the indicator's Stop button the keyboard focus the moment the
+        human presses it, so a key in flight at that moment went to the indicator (the app saw a press
+        without its release, or lost a character).  ``hold()`` -> True while the human's pointer is on
+        the Stop button: no NEW key stroke starts then (a stroke already begun is finished), bounded by
+        HOVER_HOLD_MAX_S.  ``release_ok(timeout)`` blocks until the user's window has the focus back
+        after a Stop press (keys still held are released only then, so their release reaches it)."""
+        self._hover_hold = hold
+        self._release_ok = release_ok
 
     def set_position_provider(self, fn) -> None:
         """fn() -> (nx, ny) | None: the REAL pointer position, normalized like every other
@@ -949,8 +971,33 @@ class InputController:
             raise InputError(f"key code {code} cannot be delivered on X11 (X keycodes stop at "
                              "255 = evdev 247)")
 
+    def _wait_hover_hold(self):
+        fn = self._hover_hold
+        try:
+            if fn is None or not fn():
+                return
+        except Exception:  # noqa: BLE001 - a broken hook must not block input
+            return
+        t0 = self._clock()
+        while True:
+            self._poll_abort(force=True)             # Stop pressed meanwhile: abort, nothing in flight
+            try:
+                if not fn():
+                    return
+            except Exception:  # noqa: BLE001
+                return
+            if self._clock() - t0 >= HOVER_HOLD_MAX_S:
+                raise HoverHoldTimeout(
+                    f"the human's pointer has rested on Steel Hand's Stop button for {HOVER_HOLD_MAX_S:g} s, "
+                    "so no further keys were sent (on this desktop a key pressed at the moment they click "
+                    "Stop would reach the wrong window). Ask the human, or retry once the pointer is away "
+                    "from the Stop button.")
+            self._raw_sleep(0.01)
+
     def _press(self, code: int):
         self._check_code(code)
+        if not [c for c in self._keys_down if c not in self._held_names.values()]:
+            self._wait_hover_hold()                  # only before a NEW stroke, never inside one
         # backstop for every path (key, hold, key_down, click modifiers, typing): never hold a
         # dangerous chord (power/sleep keys, Alt+SysRq, Ctrl+Alt+F<n>/Delete/BackSpace)
         try:
@@ -1245,12 +1292,18 @@ class InputController:
 
                 try:
                     for i, ch in enumerate(text):
+                        prog["at"] = i
                         self._poll_abort()
                         if self._type_char(ch, i, delay, km, pending, start, flush):
                             prog["typed"] += 1
                             if delay:
                                 self._sleep(delay)
                     flush()
+                except HoverHoldTimeout as e:
+                    incomplete = TypeIncomplete(
+                        f"{e} {prog['typed']} of {prog['total']} characters were typed; the rest were NOT",
+                        done=prog["typed"], total=prog["total"], stopped_at=prog.get("at", 0), failed=failed,
+                        pastes=prog["pastes"], reason="hover_hold")
                 except _PasteLimit as lim:
                     incomplete = TypeIncomplete(
                         f"typing stopped after {prog['pastes']} clipboard-paste fallbacks (the limit "
@@ -2319,6 +2372,11 @@ class InputController:
     def _release_keys(self):
         held = list(dict.fromkeys(self._keys_down))
         self._keys_down.clear()
+        if held and self._kbd is not None and self._release_ok is not None:
+            try:
+                self._release_ok(RELEASE_WAIT_MAX_S)
+            except Exception:  # noqa: BLE001 - release anyway
+                pass
         if self._kbd is not None:
             for c in reversed(held):
                 try:

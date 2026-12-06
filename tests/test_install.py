@@ -767,3 +767,57 @@ class GnomeExtensionSource(unittest.TestCase):
         self.assertIn("const PATH = '%s';" % deskbridge.EXT_PATH, js)
         for bad in ("eval(", "Function(", "Shell.Eval", "spawn", "GLib.spawn", "Clutter.VirtualInputDevice"):
             self.assertNotIn(bad, js)
+
+    # The Bridge's Activate() run under node with stand-ins for GNOME Shell's modules (skipped
+    # without node): on GNOME 47 the overview shown at login hid at once inside
+    # Main.activateWindow() and then focused the topmost window, so the first focus_window after
+    # login failed.
+    _HARNESS = r"""
+const Meta = {WindowType: {NORMAL: 0, DIALOG: 1, MODAL_DIALOG: 2}, MaximizeFlags: {BOTH: 3}};
+const Gio = {}, Shell = {}, GLib = {};
+class Extension {}
+function win(id) {
+    return {id, get_id: () => id, is_override_redirect: () => false, get_window_type: () => 0,
+            is_skip_taskbar: () => false};
+}
+const W = [win(11), win(22)];
+const calls = [];
+const display = {focus_window: null};
+const overview = {visible: OVERVIEW};
+const Main = {
+    overview,
+    activateWindow(w) {
+        calls.push(w.get_id());
+        display.focus_window = w;
+        if (overview.visible) {            // login overview: hides at once, focuses the topmost
+            overview.visible = false;
+            display.focus_window = W[1];
+        }
+    },
+};
+globalThis.global = {get_window_actors: () => W.map(w => ({meta_window: w})), display};
+"""
+
+    def _activate(self, overview):
+        import re
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        with open(os.path.join(self.DIR, "extension.js")) as f:
+            js = f.read()
+        js = re.sub(r"(?m)^import .*$", "", js).replace("export default class", "class")
+        code = (self._HARNESS.replace("OVERVIEW", "true" if overview else "false") + js +
+                "\nconst ok = new Bridge().Activate('11');\n"
+                "console.log(JSON.stringify({ok, calls, focus: display.focus_window && display.focus_window.get_id()}));\n")
+        r = subprocess.run([node, "-"], input=code, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_activate_after_the_login_overview_focuses_the_window(self):
+        r = self._activate(overview=True)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["focus"], 11)
+
+    def test_activate_without_overview_activates_once(self):
+        r = self._activate(overview=False)
+        self.assertEqual((r["ok"], r["focus"], r["calls"]), (True, 11, [11]))

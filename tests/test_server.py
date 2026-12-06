@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 W, H = 1568, 980
@@ -1097,6 +1098,16 @@ class TestReviewFixes(unittest.TestCase):
         self.assertIn("remaining 7 characters (from position 9", t)
         self.assertIn("clipboard_write", t)
 
+    def test_type_held_by_a_parked_pointer_says_so(self):
+        c = self.client(STEELHAND_FAKE_TYPE_INCOMPLETE="hover")
+        r = c.comp(action="type", text="abcdefghijklmnop", screenshot=False)
+        self.assertTrue(r["isError"])
+        t = text(r)
+        self.assertIn("7 of 16 characters were typed", t)
+        self.assertIn("remaining 9 characters (from position 7", t)
+        self.assertIn("Stop button", t)
+        self.assertNotIn("clipboard-paste", t)
+
     # F7 -- cancellation, ping during a call, queued calls, EOF, call budget
     def test_cancel_running_type(self):
         c = self.client(STEELHAND_FAKE_TYPE_MS="20")
@@ -1873,3 +1884,43 @@ class ScrollText(unittest.TestCase):
         self.assertEqual(server._scroll_text("left", 2, "", {"dx": -2.0, "dy": 0.0, "hires": True, "path": "uinput"}),
                          "Scrolled left by 2 notches.")
         self.assertEqual(server._scroll_text("left", 2, "", None), "Scrolled left by 2 notches.")
+
+
+class HoverHoldEvents(unittest.TestCase):
+    """Indicator events -> the input hooks (KWin 5.27 Stop-while-typing)."""
+
+    def setUp(self):
+        global server
+        from steelhand import server
+        self.saved = dict(server._HOVER)
+        server._HOVER.update(on=False, seen=False, stop_t=None)
+        server._HOVER["back"] = __import__("threading").Event()
+        self.addCleanup(server._HOVER.update, self.saved)
+
+    def test_hold_on_off(self):
+        server._on_indicator_event("hold_on")
+        self.assertTrue(server._hover_hold())
+        server._on_indicator_event("hold_off")
+        self.assertFalse(server._hover_hold())
+
+    def test_a_dead_helper_ends_the_hold(self):
+        server._on_indicator_event("hold_on")
+        server._on_indicator_event("helper_gone")
+        self.assertFalse(server._hover_hold())
+
+    def test_release_waits_for_focus_back_only_after_a_held_stop(self):
+        import time as _t
+        t0 = _t.monotonic()
+        server._focus_back_wait(0.5)                    # no hold ever seen (other desktops): no wait
+        self.assertLess(_t.monotonic() - t0, 0.1)
+        server._on_indicator_event("hold_on")
+        with mock.patch.object(server, "_latch_set"), mock.patch.object(server, "_file_exists", return_value=True), \
+                mock.patch.object(server, "_safe_release"), mock.patch.object(server, "_LATCH", {"file_seen": True}):
+            server._on_indicator_event("user_stop")
+        t0 = _t.monotonic()
+        server._focus_back_wait(0.3)                    # nothing came back: bounded wait
+        self.assertGreaterEqual(_t.monotonic() - t0, 0.25)
+        server._on_indicator_event("focus_back")
+        t0 = _t.monotonic()
+        server._focus_back_wait(0.3)
+        self.assertLess(_t.monotonic() - t0, 0.1)
