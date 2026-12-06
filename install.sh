@@ -227,8 +227,11 @@ from gi.repository import Gio, GdkPixbuf' 2>&1)"; then
     die "missing PyGObject; install the packages above and re-run"
   fi
   say "python: $("$PYBIN" -c 'import sys; print(sys.version.split()[0])') at $PYBIN with PyGObject: ok"
-  local oerr
-  if ! oerr="$("$PYBIN" -c 'import cairo
+  # Importing Gtk runs Gdk.init_check(); with XDG_RUNTIME_DIR unset GLib falls back to the user
+  # cache dir and mkdirs it (~/.cache), so point the probe at a throwaway one.
+  local oerr probe_cache
+  probe_cache="$(mktemp -d)"
+  if ! oerr="$(XDG_CACHE_HOME="$probe_cache" "$PYBIN" -c 'import cairo
 import gi
 gi.require_foreign("cairo")
 gi.require_version("Gtk", "3.0")
@@ -239,6 +242,7 @@ from gi.repository import Gtk' 2>&1)"; then
     say "To get the overlay, install:"
     overlay_hint
   fi
+  rm -rf -- "$probe_cache"
   local h missing=()
   for h in gio xdg-open; do
     command -v "$h" >/dev/null 2>&1 || missing+=("$h")

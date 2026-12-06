@@ -480,9 +480,9 @@ input and prints `RESULT: OK` or `PROBLEMS FOUND`:
   on the current code with the host desktop idle; it cannot run while the host is in use.
 - Clients: used end to end from Claude Code and from inside Claude Desktop (screenshot, window
   list and focus, click, typing, clipboard, `expect_window`, focus warning, a pointer move across
-  two monitors). From the ChatGPT desktop app (Codex) one short task was run: it took a screenshot, opened a
-  text editor, clicked in it and typed a sentence, which appeared as typed. Scrolling, dragging, the
-  clipboard and the window tools have not been driven from that client.
+  two monitors). From the ChatGPT desktop app (Codex) two short tasks were run on COSMIC: screenshot, opening a
+  text editor, click and typing; then `focus_window`, key presses, `clipboard_write` and paste, a drag
+  that selected a line, `clipboard_read` (it returned that line) and scrolling.
 - GNOME on Wayland: notification instead of overlay; window list, `focus_window` and the real cursor
   position only with the optional extension. `focus_window` is implemented for X11 window managers,
   COSMIC, KDE Plasma (KWin scripting), GNOME with the extension and wlroots compositors that offer

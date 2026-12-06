@@ -486,9 +486,9 @@ denetler ve `RESULT: OK` ya da `PROBLEMS FOUND` yazar:
   en son güncel kodla, ana masaüstü boştayken geçmiştir; ana masaüstü kullanılırken çalıştırılamaz.
 - İstemciler: Claude Code'dan ve Claude Desktop'ın içinden uçtan uca kullanılmıştır (ekran görüntüsü,
   pencere listesi ve odak, tıklama, yazma, pano, `expect_window`, odak uyarısı, iki monitör arasında
-  işaretçi hareketi). ChatGPT masaüstü uygulamasından (Codex) kısa bir görev çalıştırılmıştır: ekran görüntüsü
-  almış, bir metin düzenleyici açmış, içine tıklamış ve bir cümle yazmıştır; cümle yazıldığı gibi görünmüştür.
-  Kaydırma, sürükleme, pano ve pencere araçları o istemciden sürülmemiştir.
+  işaretçi hareketi). ChatGPT masaüstü uygulamasından (Codex) COSMIC üzerinde iki kısa görev çalıştırılmıştır:
+  ekran görüntüsü, metin düzenleyici açma, tıklama ve yazma; ardından `focus_window`, tuş basışları,
+  `clipboard_write` ve yapıştırma, bir satırı seçen sürükleme, `clipboard_read` (o satırı döndürdü) ve kaydırma.
 - Wayland üzerinde GNOME: kaplama yerine bildirim; pencere listesi, `focus_window` ve gerçek imleç
   konumu yalnızca isteğe bağlı eklentiyle. `focus_window` X11 pencere yöneticileri, COSMIC, KDE Plasma
   (KWin betikleri), eklentili GNOME ve wlr foreign-toplevel sunan wlroots bileşikleri için
