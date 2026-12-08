@@ -348,6 +348,7 @@ durmuş olmaz). Sunucu uzun çağrılar sırasında `ping`'lere yanıt vermeyi s
 | `STEELHAND_INDICATOR_BANNER_S` | Yalnızca GNOME bildirimi: şeridin saat menüsüne geçmeden önce göründüğü süre (varsayılan 3 sn, 0 = şerit yok) |
 | `STEELHAND_INDICATOR_COLOR` | Vurgu rengi: `#rrggbb`, `#rgb` veya `r,g,b` |
 | `STEELHAND_INDICATOR_POSITION` | Şerit konumu: `top` (varsayılan) veya `bottom` |
+| `STEELHAND_INDICATOR_HAND` | `0`, yapay zekânın imlecinde çizilen çelik eli gizler (varsayılan açık; yalnızca kaplamada) |
 | `STEELHAND_SCREENSHOT_BACKEND` | Tek bir yakalama arka ucunu zorlar (yukarıdaki listeden bir ad, ayrıca `custom`) |
 | `STEELHAND_SCREENSHOT_CMD` | Özel yakalama komutu, `{file}` çıktı yoludur; ilk bu denenir |
 | `STEELHAND_SESSION_TYPE` | Algılamayı geçersiz kılar: `wayland`, `x11` veya `tty` |

@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import shutil
 import signal
@@ -128,6 +129,34 @@ class TestGeometry(unittest.TestCase):
         self.assertFalse(ind.in_box(0.5, 0.5, n))
         bottom = ind.hitbox_rect(out, lay, "bottom")
         self.assertGreater(bottom[1], out[3] / 2)
+
+    def test_banner_layout_numbers(self):
+        self.assertEqual((ind.BANNER_H, ind.BTN_H), (34, 24))
+        lay = ind.banner_layout(400, 60, 1829)
+        self.assertEqual(lay["h"], 34)
+        bx, by, bw, bh = lay["btn"]
+        self.assertEqual((by, bw, bh), (5, 60 + 24, 24))
+        self.assertEqual(bx + bw + by, lay["w"])                  # same inset right as top / bottom
+        self.assertEqual(lay["glyph"], (13 + ind.GLYPH_PX / 2.0, 17.0))
+        self.assertEqual(lay["text_x"], 13 + ind.GLYPH_PX + 8)
+        # the Stop hit-box the server refuses pointer actions on is derived from the same numbers
+        hb = ind.hitbox_rect((0, 0, 1829, 1143), lay, "top")
+        ox, _oy = ind.banner_origin(1829, 1143, lay["w"], lay["h"])
+        self.assertEqual(hb, (ox + bx - 4, ind.BANNER_MARGIN + 5 - 4, bw + 8, 24 + 8))
+        hb = ind.hitbox_rect((0, 0, 1829, 1143), lay, "bottom")
+        self.assertEqual(hb[1], 1143 - ind.BANNER_MARGIN - 34 + 5 - 4)
+        # and the backends' own press tests agree with it
+        o = ind._Out(1, 10, 4)
+        o.lay = lay
+        wl = object.__new__(ind.WlOverlay)
+        s = ind._Surf("banner", o)
+        self.assertTrue(wl._in_btn(s, bx + 1, by + 1))
+        self.assertTrue(wl._in_btn(s, bx + bw - 1, by + bh - 1))
+        self.assertFalse(wl._in_btn(s, bx - 4, by + 12))
+        gtk = object.__new__(ind.GtkOverlay)
+        gtk.lays = [lay]
+        self.assertTrue(gtk._in_btn(0, bx + bw - 1, by + bh - 1))
+        self.assertFalse(gtk._in_btn(0, bx + bw + 4, by))
 
     def test_banner_shrinks_on_narrow_outputs(self):
         lay = ind.banner_layout(2000, 60, 800)
@@ -456,6 +485,18 @@ class TestDrawing(unittest.TestCase):
         left = rgb_at(s2, bx + 3, by + 3)
         right = rgb_at(s2, bx + bw - 6, by + 3)
         self.assertGreater(sum(left), sum(right))
+        # new look: steel-hand glyph instead of the dot, a dark stop square before the label,
+        # dark steel gradient body (lighter at the top than at the bottom)
+        gx, gy = lay["glyph"]
+        glyph = [rgb_at(s, x, y) for x in range(int(gx) - 8, int(gx) + 8) for y in range(int(gy) - 8, int(gy) + 8)
+                 if alpha_at(s, x, y) > 200 and min(rgb_at(s, x, y)) > 150]
+        self.assertGreater(len(glyph), 20)                              # light steel pixels
+        lw = te.measure("<b>Stop</b>", ind.FONT_PX - 1)
+        sq_x = bx + (bw - (ind.STOP_GLYPH + ind.STOP_GAP + lw)) / 2.0 + ind.STOP_GLYPH / 2.0
+        self.assertLess(max(rgb_at(s, int(sq_x), by + bh // 2)), 60)    # the stop square
+        x_mid = lay["text_x"] + lay["text_w"] + 6
+        top, bottom = rgb_at(s, x_mid, 4), rgb_at(s, x_mid, lay["h"] - 5)
+        self.assertGreater(sum(top), sum(bottom))
         if os.path.exists("/nonexistent/x"):  # pragma: no cover
             os.remove("/nonexistent/x")
 
@@ -1324,6 +1365,415 @@ class TestReviewFixes(unittest.TestCase):
         self.addCleanup(c.close)
         self.assertTrue(c.start(), c.errors)
         self.assertEqual(oct(os.stat(lp).st_mode & 0o777), "0o600")
+
+
+# --------------------------------------------------------------------------- the steel hand ("AI cursor")
+class _FakeWl:
+    """Records the requests a WlOverlay sends (no socket, no display)."""
+
+    def __init__(self):
+        self.n = 100
+        self.sent = []
+
+    def new_id(self):
+        self.n += 1
+        return self.n
+
+    def send(self, oid, op, body=b"", fds=None):
+        self.sent.append((oid, op, bytes(body)))
+
+    def sync(self):
+        return self.new_id()
+
+
+class TestHandGeometry(unittest.TestCase):
+    def test_origin_puts_the_fingertip_on_the_pointer_and_stays_on_the_output(self):
+        sx, sy, tx, ty = ind.hand_origin(500, 400, 2000, 800)
+        self.assertEqual((sx + tx, sy + ty), (500 + ind.HAND_NUDGE[0], 400 + ind.HAND_NUDGE[1]))
+        self.assertEqual((tx, ty), ind.HAND_TIP_AT)
+        self.assertLessEqual(max(ind.HAND_NUDGE), 3)            # the tip touches the pointer
+        # bottom-right corner: the surface stays on the output, the tip moves inside it
+        sx, sy, tx, ty = ind.hand_origin(1999, 799, 2000, 800)
+        self.assertEqual((sx, sy), (2000 - ind.HAND_SURF, 800 - ind.HAND_SURF))
+        self.assertEqual((sx + tx, sy + ty), (1999 + ind.HAND_NUDGE[0], 799 + ind.HAND_NUDGE[1]))
+        sx, sy, tx, ty = ind.hand_origin(0, 0, 2000, 800)
+        self.assertEqual((sx, sy, tx, ty), (0, 0) + ind.HAND_NUDGE)
+
+    def test_output_at(self):
+        rects = [(0, 0, 1829, 1143), (1829, -200, 1920, 1080)]
+        self.assertEqual(ind.output_at(10, 10, rects), 0)
+        self.assertEqual(ind.output_at(1829, 0, rects), 1)
+        self.assertEqual(ind.output_at(1828.9, 1142.9, rects), 0)
+        self.assertIsNone(ind.output_at(2000, 1000, rects))       # the gap below the right monitor
+        self.assertIsNone(ind.output_at(5, 5, []))
+
+    def test_press_scale(self):
+        self.assertEqual(ind.press_scale(-0.01), 1.0)
+        self.assertAlmostEqual(ind.press_scale(ind.HAND_PRESS_S / 2), ind.HAND_PRESS_SCALE)
+        self.assertLess(ind.press_scale(0.03), 1.0)
+        self.assertEqual(ind.press_scale(ind.HAND_PRESS_S), 1.0)
+
+    def test_rate_limiter(self):
+        rl = ind.RateLimiter(30)
+        sent = [t / 1000.0 for t in range(0, 1000) if rl.offer((t, 0), t / 1000.0)]
+        self.assertLessEqual(len(sent), 31)
+        self.assertGreaterEqual(len(sent), 29)
+        self.assertGreaterEqual(min(b - a for a, b in zip(sent, sent[1:])), 1 / 30.0 - 1e-9)
+        self.assertEqual(rl.flush(1.0), (999, 0))                 # the final position is never lost
+        self.assertIsNone(rl.flush(1.0))
+        self.assertIsNone(rl.flush(2.0, (999, 0)))                # already delivered
+        self.assertFalse(rl.offer((999, 0), 5.0))                 # unchanged: nothing to send
+        self.assertEqual(rl.flush(5.0, (1, 1)), (1, 1))
+        rl.reset()
+        self.assertTrue(rl.offer((1, 1), 5.001))                  # a new action starts afresh
+
+    def test_hand_env_switch(self):
+        for v, on in (("", True), ("1", True), ("0", False), ("off", False), ("no", False)):
+            with mock.patch.dict(os.environ, {"STEELHAND_INDICATOR_HAND": v}):
+                self.assertIs(ind.hand_enabled(), on, v)
+
+
+@unittest.skipIf(cairo is None, "pycairo missing")
+class TestHandDrawing(unittest.TestCase):
+    def silhouette(self, tx, ty, scale=1.0, size=ind.HAND_SURF):
+        return {(x, y) for x0, y, w, _h in ind.hand_rects(tx, ty, scale, size) for x in range(x0, x0 + w)}
+
+    def test_fingertip_is_the_hot_spot(self):
+        tx, ty = ind.HAND_TIP_AT
+        pix = self.silhouette(tx, ty)
+        self.assertTrue(pix)
+        near = [p for p in pix if abs(p[0] + 0.5 - tx) <= 2 and abs(p[1] + 0.5 - ty) <= 2]
+        self.assertTrue(near, "no silhouette at the fingertip")
+        # nothing of the hand lies beyond the fingertip in the direction the finger points (up-left)
+        d = (math.sin(ind.HAND_TILT), -math.cos(ind.HAND_TILT))
+        self.assertLess(d[0], 0)
+        self.assertLess(d[1], 0)
+        reach = max((x + 0.5 - tx) * d[0] + (y + 0.5 - ty) * d[1] for x, y in pix)
+        self.assertLessEqual(reach, 1.0)
+        # the hand extends down-right of the tip, about HAND_PX tall
+        ys = [y for _x, y in pix]
+        xs = [x for x, _y in pix]
+        self.assertAlmostEqual(max(ys) - min(ys) + 1, ind.HAND_PX, delta=1.5)
+        self.assertGreater(sum(xs) / len(xs), tx + 8)
+        self.assertGreater(sum(ys) / len(ys), ty + 8)
+
+    def test_design_constants_match_the_path(self):
+        s = cairo.ImageSurface(cairo.FORMAT_A8, 8, 8)
+        c = cairo.Context(s)
+        c.rotate(ind.HAND_TILT)
+        ind._hand_outline(c)
+        c.identity_matrix()
+        x0, y0, x1, y1 = c.fill_extents()
+        self.assertAlmostEqual(y1 - y0, ind.HAND_UNITS_H, delta=0.3)
+        bw, bh, left, top = ind.HAND_BOX_UNITS
+        self.assertAlmostEqual(x1 - x0, bw, delta=0.3)
+        self.assertAlmostEqual(-x0, left, delta=0.3)
+        self.assertAlmostEqual(-y0, top, delta=0.3)
+
+    def test_hand_fits_its_surface_with_glow_and_shadow_and_looks_like_steel(self):
+        n = ind.HAND_SURF
+        s = cairo.ImageSurface(cairo.FORMAT_ARGB32, n, n)
+        tx, ty = ind.HAND_TIP_AT
+        ind.draw_hand_surface(cairo.Context(s), tx, ty, (1.0, 0.48, 0.1))
+        s.flush()
+        edge = [alpha_at(s, x, y) for x in range(n) for y in (0, n - 1)] + \
+               [alpha_at(s, x, y) for y in range(n) for x in (0, n - 1)]
+        self.assertEqual(max(edge), 0)                       # nothing clipped by the surface
+        pix = self.silhouette(tx, ty)
+        inside = [rgb_at(s, x, y) for x, y in pix if alpha_at(s, x, y) == 255]
+        self.assertGreater(len(inside), 200)
+        grey = [p for p in inside if max(p) - min(p) < 40]   # steel: (nearly) neutral greys
+        self.assertGreater(len(grey) / len(inside), 0.9)
+        lum = sorted(sum(p) / 3 for p in grey)
+        self.assertGreater(lum[-1], 200)                     # light steel ...
+        self.assertLess(lum[len(lum) // 10], 150)            # ... to dark steel (gradient + outline)
+        # pressed: smaller, still anchored at the fingertip
+        small = self.silhouette(tx, ty, 0.9)
+        self.assertLess(len(small), len(pix))
+        self.assertTrue([p for p in small if abs(p[0] + 0.5 - tx) <= 2 and abs(p[1] + 0.5 - ty) <= 2])
+
+    def test_opaque_x11_shape_and_fill(self):
+        tx, ty = ind.HAND_TIP_AT
+        rects = ind.hand_rects(tx, ty)
+        self.assertTrue(all(h == 1 and w >= 1 for _x, _y, w, h in rects))
+        s = cairo.ImageSurface(cairo.FORMAT_ARGB32, ind.HAND_SURF, ind.HAND_SURF)
+        ind.draw_hand_opaque(cairo.Context(s), ind.HAND_SURF, ind.HAND_SURF, tx, ty)
+        self.assertEqual(alpha_at(s, 0, 0), 255)              # flat steel; the shape cuts the silhouette
+        r, g, b = rgb_at(s, ind.HAND_SURF - 1, ind.HAND_SURF - 1)
+        self.assertEqual((r, g, b), tuple(int(round(c * 255)) for c in ind.STEEL_MID))
+
+    def test_banner_glyph_is_a_small_hand(self):
+        s = cairo.ImageSurface(cairo.FORMAT_ARGB32, 40, 40)
+        ind.draw_hand_glyph(cairo.Context(s), 20, 20, (1, 0.5, 0.1))
+        s.flush()
+        pts = [(x, y) for x in range(40) for y in range(40) if alpha_at(s, x, y) > 128]
+        ys = [y for _x, y in pts]
+        xs = [x for x, _y in pts]
+        self.assertAlmostEqual(max(ys) - min(ys) + 1, ind.GLYPH_PX, delta=1.5)
+        self.assertAlmostEqual((max(ys) + min(ys)) / 2.0, 19.5, delta=1.5)    # centred
+        self.assertAlmostEqual((max(xs) + min(xs)) / 2.0, 19.5, delta=1.5)
+
+
+class TestHandModel(unittest.TestCase):
+    def setUp(self):
+        self.ctl = ind.Controller(out_fd=os.open(os.devnull, os.O_WRONLY), stop_path="/nonexistent/x",
+                                  idle_s=8, lng="en")
+        self.addCleanup(os.close, self.ctl.out_fd)
+        self.t = [100.0]
+        self.ctl.clock = lambda: self.t[0]
+        self.b = _RecBackend()
+        self.ctl.attach(self.b)
+
+    def test_follows_only_while_active_and_never_while_stopped(self):
+        ctl, m = self.ctl, self.ctl.model
+        ctl.handle({"t": "hand", "x": 0.3, "y": 0.4})
+        self.assertIsNone(m.hand)                              # nothing shown: no action yet
+        ctl.handle({"t": "action", "kind": "move"})
+        ctl.handle({"t": "hand", "x": 0.3, "y": 0.4})
+        self.assertEqual(ctl.hand_view(self.t[0]), (0.3, 0.4, 1.0))
+        ctl.handle({"t": "hand", "x": "bad", "y": 0.4})
+        ctl.handle({"t": "hand", "x": 1.7, "y": -3})            # clamped like ripples
+        self.assertEqual(m.hand, (1.0, 0.0))
+        ctl.on_press()                                         # the human pressed Stop
+        self.assertEqual(m.phase, ind.STOPPED)
+        self.assertIsNone(m.hand)
+        self.assertIsNone(ctl.hand_view(self.t[0]))
+        ctl.handle({"t": "hand", "x": 0.5, "y": 0.5})          # a late update from the glide
+        self.assertIsNone(m.hand)
+
+    def test_press_animation_wakes_and_ends(self):
+        ctl, m = self.ctl, self.ctl.model
+        ctl.handle({"t": "action", "kind": "click"})
+        self.t[0] += 3.0                                       # border breath over: static
+        ctl.handle({"t": "hand", "x": 0.5, "y": 0.5})
+        self.assertGreaterEqual(ctl.next_wake(self.t[0]), 0.9)     # a still hand costs nothing
+        ctl.handle({"t": "hand", "x": 0.5, "y": 0.5, "press": 1})
+        self.assertLessEqual(ctl.next_wake(self.t[0]), 1.0 / ind.ANIM_FPS + 1e-9)
+        self.t[0] += ind.HAND_PRESS_S / 2
+        self.assertAlmostEqual(ctl.hand_view(self.t[0])[2], ind.HAND_PRESS_SCALE, places=2)
+        self.t[0] += ind.HAND_PRESS_S
+        self.assertEqual(ctl.hand_view(self.t[0])[2], 1.0)
+        self.assertGreater(ctl.next_wake(self.t[0]), 1.0 / ind.ANIM_FPS)
+
+    def test_hidden_during_capture_and_gone_after_fade(self):
+        ctl, m = self.ctl, self.ctl.model
+        ctl.handle({"t": "action", "kind": "click"})
+        ctl.handle({"t": "hand", "x": 0.5, "y": 0.5})
+        ctl.handle({"t": "hide", "id": 1})
+        self.assertIsNone(ctl.hand_view(self.t[0]))
+        ctl.handle({"t": "show", "id": 1})
+        self.assertIsNotNone(ctl.hand_view(self.t[0]))
+        m.idle(self.t[0])                                      # fading with the indicator
+        self.assertIsNotNone(ctl.hand_view(self.t[0]))
+        self.t[0] += ind.FADE_S + 0.01
+        ctl.update()
+        self.assertEqual(m.phase, ind.HIDDEN)
+        self.assertIsNone(m.hand)
+
+    def test_hand_off(self):
+        with mock.patch.dict(os.environ, {"STEELHAND_INDICATOR_HAND": "0"}):
+            ctl = ind.Controller(out_fd=self.ctl.out_fd, stop_path="/nonexistent/x", lng="en")
+        ctl.handle({"t": "action", "kind": "click"})
+        ctl.handle({"t": "hand", "x": 0.5, "y": 0.5, "press": 1})
+        self.assertIsNone(ctl.model.hand)
+        self.assertIsNone(ctl.hand_view(ctl.clock()))
+
+
+@unittest.skipIf(cairo is None, "pycairo missing")
+class TestHandWayland(unittest.TestCase):
+    """WlOverlay with a recording fake connection: surfaces, margins, commits (no display)."""
+
+    def setUp(self):
+        import struct
+        from steelhand import _wl
+        self.st = struct
+        self.ctl = ind.Controller(out_fd=os.open(os.devnull, os.O_WRONLY), stop_path="/nonexistent/x",
+                                  idle_s=8, lng="en")
+        self.addCleanup(os.close, self.ctl.out_fd)
+        ov = object.__new__(ind.WlOverlay)
+        ov._wl, ov.w, ov.h = _wl, _FakeWl(), {}
+        ov.comp, ov.comp_v, ov.shm, ov.lsh = 1, 4, 2, 3
+        ov.fsm = ov.vpm = ov.amm = ov.csm = 0
+        ov.can_alpha, ov.capture, ov.pending, ov.focus_guard = False, False, None, None
+        ov.te = ind.TextEngine()
+        ov.ctl = self.ctl
+        ov.outputs = {}
+        for g, (x, w) in enumerate(((0, 1000), (1000, 1000)), 1):
+            o = ind._Out(g, 10 + g, 4)
+            o.lpos, o.lsize, o.ready, o.name = (x, 0), (w, 800), True, "OUT-%d" % g
+            ov.outputs[g] = o
+        self.ctl.attach(ov)
+        self.ov = ov
+        self.addCleanup(ov._destroy_all)
+
+    def configure_all(self):
+        for o in self.ov.outputs.values():
+            for s in o.surfs.values():
+                if not s.configured:        # (strips are stretched along their edge by the compositor)
+                    r = o.rect()
+                    w, h = s.want[0] or r[2], s.want[1] or r[3] - 2 * ind.BORDER_T
+                    self.ov._on_ls(s, 0, self.st.pack("<III", 1, w, h))
+
+    def render(self):
+        self.ov.render(self.ctl.clock())
+        self.configure_all()
+        n = len(self.ov.w.sent)
+        self.ov.render(self.ctl.clock())
+        return self.ov.w.sent[n:]
+
+    def test_shown_on_the_pointer_output_only_and_moved_without_repaint(self):
+        ov, ctl, P = self.ov, self.ctl, self.st.pack
+        ctl.handle({"t": "action", "kind": "move"})
+        ctl.handle({"t": "hand", "x": 0.75, "y": 0.5})          # global (1500, 400): the right output
+        sent = self.render()
+        left, right = ov.outputs[1], ov.outputs[2]
+        self.assertNotIn("hand", left.surfs)
+        hs = right.surfs["hand"]
+        self.assertEqual(hs.want, (ind.HAND_SURF, ind.HAND_SURF))
+        sx, sy, _tx, _ty = ind.hand_origin(500, 400, 1000, 800)
+        self.assertEqual(hs.margin, (sy, 0, 0, sx))
+        self.assertIn((hs.lsid, 3, P("<iiii", sy, 0, 0, sx)), ov.w.sent)
+        self.assertIn(hs.sid, [oid for oid, op, _b in sent if op == 1])     # drawn (attach)
+        # its input region is empty: every click passes through (also over the Stop button)
+        i = next(k for k, (oid, op, b) in enumerate(ov.w.sent) if oid == hs.sid and op == 5)
+        reg = self.st.unpack("<I", ov.w.sent[i][2])[0]
+        self.assertFalse([1 for oid, op, _b in ov.w.sent if oid == reg and op == 1])
+        self.assertFalse([1 for oid, op, _b in ov.w.sent if oid == hs.lsid and op == 4 and _b != P("<I", 0)])
+        # a plain move: new margin + commit, no new buffer
+        n = len(ov.w.sent)
+        ctl.handle({"t": "hand", "x": 0.80, "y": 0.55})
+        mine = [(op, b) for oid, op, b in ov.w.sent[n:] if oid in (hs.sid, hs.lsid)]
+        sx, sy, _tx, _ty = ind.hand_origin(600, 440, 1000, 800)
+        self.assertIn((3, P("<iiii", sy, 0, 0, sx)), mine)
+        self.assertIn((6, b""), mine)
+        self.assertNotIn(1, [op for op, _b in mine if op == 1])
+        # nothing changed: nothing sent for it
+        n = len(ov.w.sent)
+        ov.render(ctl.clock())
+        self.assertFalse([1 for oid, op, b in ov.w.sent[n:] if oid in (hs.sid, hs.lsid)])
+        # to the other output: shown there, the old one emptied
+        ctl.handle({"t": "hand", "x": 0.1, "y": 0.1})
+        self.configure_all()
+        ov.render(ctl.clock())
+        self.assertIn("hand", left.surfs)
+        self.assertEqual(right.surfs["hand"].key, ("hand-empty",))
+        self.assertEqual(left.surfs["hand"].key[0], "hand")
+
+    def test_stop_empties_it_at_once_and_capture_hides_it(self):
+        ov, ctl = self.ov, self.ctl
+        ctl.handle({"t": "action", "kind": "click"})
+        ctl.handle({"t": "hand", "x": 0.25, "y": 0.5, "press": 1})
+        self.render()
+        hs = ov.outputs[1].surfs["hand"]
+        self.assertEqual(hs.key[0], "hand")
+        # capture: every surface of ours (the hand too) gets a blank buffer before the ack
+        ctl.handle({"t": "hide", "id": 1})
+        self.assertIsNotNone(hs.blank)
+        self.assertIn((hs.sid, 1, self.st.pack("<Iii", hs.blank.id, 0, 0)), ov.w.sent)
+        self.assertTrue(ctl.capture)
+        self.assertIsNone(ctl.hand_view(ctl.clock()))
+        n = len(ov.w.sent)
+        ctl.handle({"t": "hand", "x": 0.3, "y": 0.5})            # a move during the capture draws nothing
+        self.assertFalse([1 for oid, op, _b in ov.w.sent[n:] if oid in (hs.sid, hs.lsid)])
+        ctl.handle({"t": "show", "id": 1})
+        self.assertEqual(hs.key[0], "hand")
+        # the human presses Stop: the hand is gone in the same update
+        for b in hs.bufs:
+            b.busy = False
+        ctl.on_press()
+        self.assertEqual(ctl.model.phase, ind.STOPPED)
+        self.assertEqual(hs.key, ("hand-empty",))
+
+
+class _FakeGtkWin:
+    def __init__(self):
+        self.visible, self.pos, self.draws, self.shape = False, None, 0, None
+        self.moves = []
+
+    def move(self, x, y):
+        self.moves.append((x, y))
+
+    def get_visible(self):
+        return self.visible
+
+    def show(self):
+        self.visible = True
+
+    def hide(self):
+        self.visible = False
+
+    def queue_draw(self):
+        self.draws += 1
+
+    def shape_combine_region(self, r):
+        self.shape = r
+
+    def get_window(self):
+        return mock.Mock()
+
+
+@unittest.skipIf(cairo is None, "pycairo missing")
+class TestHandX11(unittest.TestCase):
+    def overlay(self, argb):
+        ov = object.__new__(ind.GtkOverlay)
+        ov.ctl = ind.Controller(out_fd=os.open(os.devnull, os.O_WRONLY), stop_path="/nonexistent/x", lng="en")
+        self.addCleanup(os.close, ov.ctl.out_fd)
+        ov.argb, ov.cairo, ov.wins, ov._keys = argb, cairo, {}, {}
+        ov.mons = [(0, 0, 1920, 1080), (1920, 0, 1280, 1024)]
+        made = []
+
+        def mk(mi, role):
+            w = _FakeGtkWin()
+            ov.wins[(mi, role)] = w
+            made.append((mi, role))
+            return w
+        ov._mk = mk
+        return ov, made
+
+    def test_window_on_the_pointer_monitor_moves_and_hides(self):
+        ov, made = self.overlay(True)
+        u = ind.union_rect(ov.mons)
+        ov.ctl.handle({"t": "action", "kind": "move"})
+        ov.ctl.model.hand = ((2500 - u[0]) / u[2], 500 / u[3])
+        hv = ov.ctl.hand_view(0)
+        hg = ind.from_norm(hv[0], hv[1], u)
+        ov._render_hand(1, ov.mons[1], hg, hv, 1.0)
+        w = ov.wins[(1, "hand")]
+        sx, sy, _tx, _ty = ind.hand_origin(hg[0] - 1920, hg[1], 1280, 1024)
+        self.assertEqual(w.moves[-1], (1920 + sx, sy))
+        self.assertTrue(w.visible)
+        self.assertIsNone(w.shape)                      # ARGB: no bounding shape needed
+        d = w.draws
+        ov._render_hand(1, ov.mons[1], hg, hv, 1.0)      # unchanged: no move, no redraw
+        self.assertEqual((len(w.moves), w.draws), (1, d))
+        ov._render_hand(1, ov.mons[1], None, hv, 1.0)    # the pointer left this monitor / stopped
+        self.assertFalse(w.visible)
+        self.assertEqual(made, [(1, "hand")])
+
+    def test_without_compositing_a_silhouette_shape(self):
+        ov, _made = self.overlay(False)
+        ov._render_hand(0, ov.mons[0], (300.0, 200.0), (0.1, 0.2, 1.0), 1.0)
+        w = ov.wins[(0, "hand")]
+        self.assertIsNotNone(w.shape)
+        self.assertTrue(w.visible)
+
+
+class TestHandPipe(unittest.TestCase):
+    def test_try_send_drops_instead_of_waiting_on_a_stuck_helper(self):
+        home = tempfile.mkdtemp(prefix="sh-ind-hand-")
+        self.addCleanup(shutil.rmtree, home, True)
+        c = ind.Client(backend="fake", stop_path=os.path.join(home, "STOP"),
+                       env=_helper_env(home, STEELHAND_FAKE_IND_STALL="1"))
+        self.addCleanup(c.close)
+        self.assertTrue(c.start(), c.errors)
+        t0 = time.monotonic()
+        ok = [c.try_send({"t": "hand", "x": 0.123456, "y": 0.654321}) for _ in range(5000)]
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertTrue(ok[0])
+        self.assertFalse(ok[-1])                       # the pipe filled up: dropped, not waited for
+        self.assertFalse(c.stuck)
+        self.assertTrue(c.alive)
+        self.assertFalse(c.try_send({"t": "hand", "pad": "x" * 600}))   # only short (atomic) lines
 
 
 if __name__ == "__main__":

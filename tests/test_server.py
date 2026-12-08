@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -637,6 +638,35 @@ class TestIndicatorWiring(Base):
         self.assertEqual(rip[1]["count"], 2)
         self.assertAlmostEqual(rip[3]["x"], 300.5 / W)
         self.assertNotIn("secret", json.dumps(ind_msgs(c)))   # paths/typed text never reach the banner
+
+    def test_steel_hand_follows_pointer_actions(self):
+        c = self.c
+        c.comp(action="left_click", coordinate=[100, 200], screenshot=False)
+        c.comp(action="mouse_move", coordinate=[300, 310], screenshot=False)
+        c.comp(action="key", text="a", screenshot=False)
+        c.comp(action="scroll", coordinate=[50, 60], scroll_direction="down", screenshot=False)
+        c.comp(action="left_click_drag", start_coordinate=[10, 300], coordinate=[400, 410], screenshot=False)
+        c.comp(action="cursor_position")
+        ind_sync(c)
+        hand = ind_msgs(c, "hand")
+        self.assertEqual([(round(m["x"] * W - 0.5), round(m["y"] * H - 0.5), m.get("press")) for m in hand],
+                         [(100, 200, 1), (300, 310, None), (50, 60, None), (400, 410, None)])
+        seq = [m["t"] for m in ind_msgs(c)]
+        # the click: action (the hand appears) ... hand with press, then the ripple
+        i = seq.index("hand")
+        self.assertEqual(seq[i - 1:i + 2], ["action", "hand", "ripple"])
+
+    def test_steel_hand_off(self):
+        c = Client(STEELHAND_FAKE_INDICATOR="1", STEELHAND_INDICATOR_HAND="0")
+        try:
+            c.init()
+            c.comp(action="left_click", coordinate=[100, 200], screenshot=False)
+            c.comp(action="mouse_move", coordinate=[300, 310], screenshot=False)
+            ind_sync(c)
+            self.assertEqual(ind_msgs(c, "hand"), [])
+            self.assertEqual(len(ind_msgs(c, "ripple")), 1)       # the rest of the indicator is unchanged
+        finally:
+            c.close()
 
     def test_capture_handshake_order(self):
         c = self.c
@@ -1632,6 +1662,10 @@ class TestFocusAwareness(unittest.TestCase):
         self.assertIn("Refused", recs[2]["error"])
 
 
+def c_w(server):
+    return server._dims()[0]
+
+
 class TestReviewFixes2(unittest.TestCase):
     """In-process: a real InputController on fake devices behind the server (nothing reaches the desktop)."""
 
@@ -1726,6 +1760,58 @@ class TestReviewFixes2(unittest.TestCase):
         info = c.cancel_held_buttons()
         self.assertTrue(info["stopped"])
         self.assertEqual(log[n:], [("ptr", [(ui.EV_KEY, ui.BTN_LEFT, 0)])])
+
+    def _fake_indicator(self):
+        sent = []
+
+        class FakeInd:
+            alive, banner_gate, hitboxes = True, False, []
+
+            def send(self, m, timeout=None):
+                sent.append((time.monotonic(), dict(m), "send"))
+                return True
+
+            def try_send(self, m):
+                sent.append((time.monotonic(), dict(m), "try"))
+                return True
+        self.s._HAND.update(on=None, rl=None, armed=False)
+        self.addCleanup(self.s._HAND.update, on=None, rl=None, armed=False)
+        return FakeInd(), sent
+
+    def test_steel_hand_follows_the_glide_rate_limited_and_never_blocking(self):
+        c, _log = self.controller()
+        c.set_motion_hook(self.s._hand_motion)
+        fake, sent = self._fake_indicator()
+        c._pos = (0.05, 0.05)                      # not during a pointer action: nothing is sent
+        with self.mock.patch.dict(os.environ, {"STEELHAND_POINTER_INSTANT": "0", "STEELHAND_FAKE_INDICATOR": "1"}), \
+                self.mock.patch.object(self.s, "_indicator", lambda start=True: fake):
+            r, _t = self.call(action="mouse_move", coordinate=[1200, 800], screenshot=False)
+            self.assertFalse(r["isError"])
+            n = len(sent)
+            self.call(action="key", text="a", screenshot=False)
+            self.call(action="cursor_position")
+        hand = [x for x in sent[:n] if x[1]["t"] == "hand"]
+        glide = [x for x in hand if x[2] == "try"]
+        self.assertGreaterEqual(len(glide), 3)                        # it followed the glide ...
+        gaps = [b[0] - a[0] for a, b in zip(glide, glide[1:])]
+        self.assertGreaterEqual(min(gaps), 1 / 30.0 - 0.004)           # ... at most ~30 updates per second
+        span = glide[-1][0] - glide[0][0]
+        self.assertLessEqual(len(glide), span * 30 + 2)
+        # the final position is delivered exactly once (by the glide, else by the action's end)
+        self.assertAlmostEqual(hand[-1][1]["x"], 1200.5 / c_w(self.s), places=4)
+        self.assertEqual(len([x for x in hand if abs(x[1]["x"] - hand[-1][1]["x"]) < 1e-9
+                              and abs(x[1]["y"] - hand[-1][1]["y"]) < 1e-9]), 1)
+        self.assertFalse([x for x in sent[n:] if x[1]["t"] == "hand"])   # keys / reads move no hand
+        self.assertFalse(self.s._HAND["armed"])
+
+    def test_motion_hook_is_installed_on_the_input_controller(self):
+        made = self.mock.Mock()
+        made.available.return_value = (True, "")
+        mod = self.mock.Mock(InputController=lambda: made)
+        with self.mock.patch.object(self.s, "_mod", lambda name: mod), \
+                self.mock.patch.object(self.s, "_INPUT", None):
+            self.s._inp()
+        made.set_motion_hook.assert_called_once_with(self.s._hand_motion)
 
     def test_coordinate_less_pointer_actions_are_marked_at_cursor(self):
         c, _log = self.controller()

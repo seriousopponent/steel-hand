@@ -346,6 +346,7 @@ Set them in the client's server entry (`env`) or in the shell that starts it.
 | `STEELHAND_INDICATOR_BANNER_S` | GNOME notification only: seconds the banner is shown before it moves to the clock menu (default 3, 0 = no banner) |
 | `STEELHAND_INDICATOR_COLOR` | Accent colour, `#rrggbb`, `#rgb` or `r,g,b` |
 | `STEELHAND_INDICATOR_POSITION` | `top` (default) or `bottom` banner position |
+| `STEELHAND_INDICATOR_HAND` | `0` hides the steel hand drawn at the AI's pointer (default on; overlay only) |
 | `STEELHAND_SCREENSHOT_BACKEND` | Force one capture backend (name from the list above, plus `custom`) |
 | `STEELHAND_SCREENSHOT_CMD` | Custom capture command, `{file}` is the output path; tried first |
 | `STEELHAND_SESSION_TYPE` | Override detection: `wayland`, `x11` or `tty` |

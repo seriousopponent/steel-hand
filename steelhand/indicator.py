@@ -8,7 +8,10 @@ What the human sees while the AI acts:
   * a soft glowing border around every monitor, gently "breathing";
   * a small pill-shaped banner (top centre by default) "Steel Hand - AI is controlling
     this computer - <what it is doing>" with a Stop button;
-  * a short ripple wherever the AI clicked / scrolled / dropped.
+  * a short ripple wherever the AI clicked / scrolled / dropped;
+  * a small steel pointing hand at the AI's pointer while it moves, clicks, drags or scrolls
+    ({"t":"hand","x":nx,"y":ny[,"press":1]} from the server, at most HAND_RATE_HZ per second during
+    a glide, dropped rather than waited for; "press" = a click: the hand dips to 0.9 and back).
 Clicking Stop creates the kill-switch file (STEELHAND_STOP_FILE, else
 $XDG_CONFIG_HOME/steel-hand/STOP, default ~/.config/steel-hand/STOP) and tells the server at
 once; the banner turns red ("stopped by you") and offers *press-and-hold 1 s* to resume (which
@@ -44,7 +47,8 @@ neither acts nor captures before that.
 
 Environment: STEELHAND_INDICATOR=auto|0|off|notify, STEELHAND_INDICATOR_IDLE_S (default 8),
 STEELHAND_INDICATOR_COLOR (#rrggbb), STEELHAND_INDICATOR_POSITION=top|bottom,
-STEELHAND_INDICATOR_BANNER_S (GNOME notification banner time, default 3, 0 = tray only).
+STEELHAND_INDICATOR_BANNER_S (GNOME notification banner time, default 3, 0 = tray only),
+STEELHAND_INDICATOR_HAND=0 (no steel hand at the pointer).
 Only stdlib is imported at module level; cairo / gi are imported lazily.
 """
 from __future__ import annotations
@@ -90,12 +94,29 @@ BANNER_WAIT_PAD_S = 2.0   # server side: the banner wait gives up after banner_s
 BORDER_T = 22   # strip thickness: crisp core line + inner glow
 CORE_W = 3
 OPAQUE_T = 5    # X11 without compositing manager: solid strips
-BANNER_H = 30
+BANNER_H = 34
 BANNER_MARGIN = 4
-BTN_H = 22
+BTN_H = 24
 HITBOX_PAD = 4
-RIPPLE_SIZE = 96
+RIPPLE_SIZE = 84
 FONT_PX = 13
+GLYPH_PX = 16    # the steel-hand glyph at the start of the banner
+STOP_GLYPH = 8   # the rounded "stop" square before the Stop label
+STOP_GAP = 6
+
+# the steel hand at the AI's pointer ("AI cursor")
+HAND_PX = 34              # drawn height (tilted hand, fingertip to cuff)
+HAND_TILT = -0.50         # radians: the index finger points up-left
+HAND_SURF = 52            # square surface it is drawn on (room for glow and shadow)
+HAND_TIP_AT = (8, 7)      # where the fingertip sits inside that surface (unclamped)
+HAND_NUDGE = (2, 1)       # fingertip offset from the pointer: touches it, the system cursor stays readable
+HAND_PRESS_S = 0.16       # one press (down to HAND_PRESS_SCALE and back) on a click
+HAND_PRESS_SCALE = 0.9
+HAND_RATE_HZ = 30         # server side: at most this many position updates per second
+STEEL_LIGHT = (0xE9 / 255.0, 0xED / 255.0, 0xF2 / 255.0)
+STEEL_MID = (0x9A / 255.0, 0xA4 / 255.0, 0xB1 / 255.0)
+STEEL_DARK = (0x4B / 255.0, 0x55 / 255.0, 0x63 / 255.0)
+STEEL_LINE = (0x1B / 255.0, 0x1F / 255.0, 0x26 / 255.0)
 
 NAMESPACE = "steel-hand-indicator"
 STOPPED_RGB = (229 / 255.0, 72 / 255.0, 77 / 255.0)   # #E5484D
@@ -142,6 +163,12 @@ def banner_seconds() -> float:
 
 def position() -> str:
     return "bottom" if os.environ.get("STEELHAND_INDICATOR_POSITION", "").strip().lower() == "bottom" else "top"
+
+
+def hand_enabled() -> bool:
+    """STEELHAND_INDICATOR_HAND=0 turns the steel hand at the AI's pointer off (default on)."""
+    v = os.environ.get("STEELHAND_INDICATOR_HAND", "").strip().lower()
+    return v not in ("0", "off", "false", "no", "none", "disabled")
 
 
 def parse_color(s, default=DEFAULT_RGB):
@@ -298,11 +325,14 @@ SIDES = ("top", "bottom", "left", "right")
 
 
 def banner_layout(text_w: float, btn_label_w: float, out_w: int) -> dict:
-    """Banner geometry (logical px, relative to the banner): w, h, text_x, text_w, btn (x, y, w, h), dot."""
+    """Banner geometry (logical px, relative to the banner): w, h, text_x, text_w, btn (x, y, w, h),
+    glyph (centre of the steel-hand glyph).  ``btn_label_w``: the widest button content (label, plus
+    the stop glyph where there is one).  The single source of the banner's geometry: the Stop
+    hit-box the server refuses pointer actions on is derived from ``btn`` (hitbox_rect)."""
     h = BANNER_H
-    pad, dot_r = 12, 4
-    dot_cx = pad + dot_r
-    text_x = dot_cx + dot_r + 9
+    pad = 13
+    glyph_cx = pad + GLYPH_PX / 2.0
+    text_x = pad + GLYPH_PX + 8
     inset = (h - BTN_H) // 2
     bw = int(math.ceil(btn_label_w)) + 2 * 12
     text_w = int(math.ceil(text_w))
@@ -312,7 +342,7 @@ def banner_layout(text_w: float, btn_label_w: float, out_w: int) -> dict:
         text_w = max(40, text_w - (w - maxw))
         w = text_x + text_w + 14 + bw + inset
     btn = (w - inset - bw, inset, bw, BTN_H)
-    return {"w": int(w), "h": h, "text_x": text_x, "text_w": text_w, "btn": btn, "dot": (dot_cx, h / 2.0)}
+    return {"w": int(w), "h": h, "text_x": text_x, "text_w": text_w, "btn": btn, "glyph": (glyph_cx, h / 2.0)}
 
 
 def banner_origin(out_w: int, out_h: int, bw: int, bh: int, pos: str = "top") -> tuple:
@@ -411,6 +441,64 @@ def pill_rects(w: int, h: int) -> list:
         x0 = int(math.floor(dx))
         out.append((x0, y, max(1, w - 2 * x0), 1))
     return out
+
+
+def hand_origin(lx: float, ly: float, out_w: int, out_h: int, size: int = HAND_SURF) -> tuple:
+    """Pointer at output-local (lx, ly) -> top-left (output-local) of the hand surface, kept on the
+    output, and the fingertip (the hot spot) inside that surface."""
+    tx, ty = lx + HAND_NUDGE[0], ly + HAND_NUDGE[1]
+    sx = int(round(min(max(0, tx - HAND_TIP_AT[0]), max(0, out_w - size))))
+    sy = int(round(min(max(0, ty - HAND_TIP_AT[1]), max(0, out_h - size))))
+    return sx, sy, tx - sx, ty - sy
+
+
+def output_at(gx: float, gy: float, rects) -> int | None:
+    """Index of the output (global logical rect) containing the point, None if it is in no output."""
+    for i, r in enumerate(rects):
+        if r and r[0] <= gx < r[0] + r[2] and r[1] <= gy < r[1] + r[3]:
+            return i
+    return None
+
+
+def press_scale(dt: float) -> float:
+    """Scale of the hand ``dt`` s after a click: down to HAND_PRESS_SCALE and back over HAND_PRESS_S."""
+    if not 0.0 <= dt < HAND_PRESS_S:
+        return 1.0
+    return 1.0 - (1.0 - HAND_PRESS_SCALE) * math.sin(math.pi * dt / HAND_PRESS_S)
+
+
+class RateLimiter:
+    """At most ``hz`` sends per second (server side, hand positions during a glide).  ``offer`` says
+    whether to send now; the newest value it declined is kept so ``flush`` can deliver the final
+    position once the motion ends."""
+
+    def __init__(self, hz: float = HAND_RATE_HZ):
+        self.min_dt = 1.0 / hz
+        self.t_last = -1e9
+        self.pending = None
+        self.last = None
+
+    def offer(self, value, now: float) -> bool:
+        if value == self.last:
+            self.pending = None
+            return False
+        if now - self.t_last >= self.min_dt:
+            self.t_last, self.last, self.pending = now, value, None
+            return True
+        self.pending = value
+        return False
+
+    def flush(self, now: float, value=None):
+        """-> the value to send now (``value``, else the pending one) unless it was already sent."""
+        v = self.pending if value is None else value
+        self.pending = None
+        if v is None or v == self.last:
+            return None
+        self.t_last, self.last = now, v
+        return v
+
+    def reset(self):
+        self.t_last, self.pending, self.last = -1e9, None, None
 
 
 # --------------------------------------------------------------------------- drawing (pure cairo)
@@ -574,32 +662,50 @@ def banner_markup(view: dict) -> str:
 
 def draw_banner(ctx, lay: dict, view: dict, te: TextEngine, opaque: bool = False):
     """view: state ('active'|'stopped'|'disabled'), brand, title, hint, button, hover, hold (0..1|None), accent."""
+    import cairo
     w, h = lay["w"], lay["h"]
     acc = view["accent"]
     stopped = view["state"] in ("stopped", "disabled")
     _clear(ctx)
-    bg = (0.40, 0.06, 0.08, 0.95) if stopped else (0.075, 0.075, 0.095, 0.92)
     if opaque:
-        ctx.set_source_rgb(*bg[:3])
+        ctx.set_source_rgb(*((0.40, 0.06, 0.08) if stopped else (0x1B / 255.0, 0x1E / 255.0, 0x24 / 255.0)))
         ctx.paint()
     else:
-        _pill(ctx, 0.5, 0.5, w - 1, h - 1)
-        ctx.set_source_rgba(*bg)
-        ctx.fill_preserve()
-        edge = STOPPED_RGB if stopped else acc
-        ctx.set_source_rgba(edge[0], edge[1], edge[2], 0.9)
+        # soft shadow in the 1 px the surface has around the body, then the body itself
+        _pill(ctx, 0.5, 1.0, w - 1, h - 1)
+        ctx.set_source_rgba(0, 0, 0, 0.30)
+        ctx.fill()
+        bx0, by0, bw0, bh0 = 1.5, 1.0, w - 3.0, h - 2.0
+        g = cairo.LinearGradient(0, by0, 0, by0 + bh0)
+        if stopped:
+            g.add_color_stop_rgba(0, 0.47, 0.08, 0.10, 0.95)
+            g.add_color_stop_rgba(1, 0.34, 0.04, 0.06, 0.95)
+        else:
+            g.add_color_stop_rgba(0, 0x23 / 255.0, 0x27 / 255.0, 0x2E / 255.0, 0.94)
+            g.add_color_stop_rgba(1, 0x14 / 255.0, 0x16 / 255.0, 0x1A / 255.0, 0.94)
+        _pill(ctx, bx0, by0, bw0, bh0)
+        ctx.set_source(g)
+        ctx.fill()
+        ctx.save()                       # 1 px inner highlight along the top
+        _pill(ctx, bx0, by0, bw0, bh0)
+        ctx.clip()
+        _pill(ctx, bx0 + 0.5, by0 + 1.5, bw0 - 1, bh0 - 1)
+        ctx.set_source_rgba(1, 1, 1, 0.10)
         ctx.set_line_width(1.0)
         ctx.stroke()
-    # status dot
-    dcx, dcy = lay["dot"]
-    ctx.arc(dcx, dcy, 4, 0, 2 * math.pi)
-    d = (1, 1, 1) if stopped else acc
-    ctx.set_source_rgba(d[0], d[1], d[2], 1)
-    ctx.fill()
+        ctx.restore()
+        _pill(ctx, bx0 + 0.5, by0 + 0.5, bw0 - 1, bh0 - 1)
+        edge = STOPPED_RGB if stopped else acc
+        ctx.set_source_rgba(edge[0], edge[1], edge[2], 0.55 if not stopped else 0.8)
+        ctx.set_line_width(1.0)
+        ctx.stroke()
+    draw_hand_glyph(ctx, lay["glyph"][0], lay["glyph"][1], acc)
     te.draw(ctx, banner_markup(view), lay["text_x"], h / 2.0, FONT_PX, (1, 1, 1, 0.96), lay["text_w"])
     if not view.get("button"):
         return
     bx, by, bw, bh = lay["btn"]
+    label = "<b>%s</b>" % _esc(view["button"])
+    lw = te.measure(label, FONT_PX - 1)
     if stopped:
         _pill(ctx, bx, by, bw, bh)
         ctx.set_source_rgba(1, 1, 1, 0.20 if view.get("hover") else 0.12)
@@ -617,16 +723,44 @@ def draw_banner(ctx, lay: dict, view: dict, te: TextEngine, opaque: bool = False
         ctx.set_source_rgba(1, 1, 1, 0.7)
         ctx.set_line_width(1.0)
         ctx.stroke()
-        label_rgba = (1, 1, 1, 1)
-    else:
-        k = 1.12 if view.get("hover") else 1.0
-        _pill(ctx, bx, by, bw, bh)
-        ctx.set_source_rgb(min(1, acc[0] * k), min(1, acc[1] * k), min(1, acc[2] * k))
-        ctx.fill()
-        # stop glyph
-        label_rgba = (0.08, 0.08, 0.09, 1)
-    lw = te.measure("<b>%s</b>" % _esc(view["button"]))
-    te.draw(ctx, "<b>%s</b>" % _esc(view["button"]), bx + (bw - lw) / 2.0, by + bh / 2.0, FONT_PX - 1, label_rgba)
+        te.draw(ctx, label, bx + (bw - lw) / 2.0, by + bh / 2.0, FONT_PX - 1, (1, 1, 1, 1))
+        return
+    k = 1.12 if view.get("hover") else 1.0
+    _pill(ctx, bx, by, bw, bh)
+    ctx.set_source_rgb(min(1, acc[0] * k), min(1, acc[1] * k), min(1, acc[2] * k))
+    ctx.fill_preserve()
+    sheen = cairo.LinearGradient(0, by, 0, by + bh)
+    sheen.add_color_stop_rgba(0, 1, 1, 1, 0.22)
+    sheen.add_color_stop_rgba(0.55, 1, 1, 1, 0.0)
+    ctx.set_source(sheen)
+    ctx.fill()
+    ink = (0.08, 0.08, 0.09, 1)
+    x = bx + (bw - (STOP_GLYPH + STOP_GAP + lw)) / 2.0
+    gy = by + (bh - STOP_GLYPH) / 2.0
+    _rounded_rect(ctx, x, gy, STOP_GLYPH, STOP_GLYPH, 1.8)
+    ctx.set_source_rgba(*ink)
+    ctx.fill()
+    te.draw(ctx, label, x + STOP_GLYPH + STOP_GAP, by + bh / 2.0, FONT_PX - 1, ink)
+
+
+def _rounded_rect(ctx, x, y, w, h, r):
+    ctx.new_sub_path()
+    ctx.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    ctx.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    ctx.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    ctx.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+    ctx.close_path()
+
+
+# tilted design: horizontal / vertical extent and where the fingertip sits in that box (units)
+HAND_BOX_UNITS = (31.6, 30.6, 1.7, 0.4)
+
+
+def draw_hand_glyph(ctx, cx, cy, rgb, px=GLYPH_PX):
+    """The steel hand, simplified, ``px`` tall, centred on (cx, cy) (the banner's status glyph)."""
+    bw, bh, left, top = HAND_BOX_UNITS
+    k = px / bh
+    draw_hand(ctx, cx - (bw / 2.0 - left) * k, cy - (bh / 2.0 - top) * k, rgb, k=k, simple=True)
 
 
 def draw_ripple(ctx, items, now, rgb, size=RIPPLE_SIZE):
@@ -656,6 +790,194 @@ def draw_ripple(ctx, items, now, rgb, size=RIPPLE_SIZE):
         ctx.fill()
 
 
+# The steel hand.  Designed upright in its own units (fingertip at the origin, y down, a pointing
+# right hand seen from the back: index finger up, three curled fingers to its right, thumb to the
+# left, a gauntlet cuff at the wrist), 32 units from the fingertip to the cuff, then tilted by
+# HAND_TILT about the fingertip and scaled to HAND_PX.
+HAND_FIST_Y = 14.4         # where the fist starts below the fingertip (design units)
+HAND_UNITS_H = 30.6        # height of the tilted design (units), measured: HAND_PX / this = scale
+HAND_K = HAND_PX / HAND_UNITS_H
+
+
+def _hand_outline(ctx):
+    """Silhouette path in design units (clockwise from the left side of the fingertip)."""
+    r, f = 3.2, HAND_FIST_Y
+    ctx.move_to(-r, r)
+    ctx.arc(0, r, r, math.pi, 2 * math.pi)                 # fingertip: (0, 0) is the hot spot
+    ctx.curve_to(r, 7.0, r + 0.15, 11.0, r + 0.2, f + 1.2)  # index finger, right edge
+    ctx.arc(6.25, f + 2.2, 2.85, math.pi, 2 * math.pi)     # middle finger (curled), knuckle
+    ctx.arc(11.45, f + 3.7, 2.45, math.pi + 0.2, 2 * math.pi)       # ring finger
+    ctx.arc(15.6, f + 5.3, 1.95, math.pi + 0.3, 2 * math.pi + 0.2)  # little finger
+    ctx.curve_to(17.6, f + 8.6, 17.0, f + 11.6, 15.4, f + 14.2)     # outer edge of the hand
+    ctx.line_to(15.7, f + 14.6)                             # cuff
+    ctx.line_to(15.7, f + 19.0)
+    ctx.arc(14.2, f + 19.0, 1.5, 0, math.pi / 2)
+    ctx.line_to(1.3, f + 20.5)
+    ctx.arc(1.3, f + 19.0, 1.5, math.pi / 2, math.pi)
+    ctx.line_to(-0.2, f + 14.6)
+    ctx.curve_to(-0.8, f + 13.4, -1.5, f + 12.3, -2.5, f + 11.4)    # heel of the hand -> thumb
+    ctx.curve_to(-3.9, f + 10.5, -5.4, f + 9.9, -6.6, f + 9.4)      # thumb, underside
+    ctx.arc(-6.9, f + 7.35, 2.05, math.pi / 2 + 0.15, 3 * math.pi / 2 - 0.3)   # thumb tip
+    ctx.curve_to(-5.5, f + 4.7, -4.3, f + 4.3, -r - 0.2, f + 4.1)   # thumb, upper edge
+    ctx.curve_to(-r - 0.2, 12.0, -r - 0.1, 7.5, -r, r)    # index finger, left edge
+    ctx.close_path()
+
+
+def _hand_details(ctx, u):
+    """Engraved lines (darker, with a light lower lip) and rivets, in design units; ``u`` = one
+    device pixel in design units."""
+    f = HAND_FIST_Y
+    lines = [
+        ((-1.6, 7.5), (0.0, 7.8), (1.6, 7.5)),            # index finger joints
+        ((-1.7, 11.8), (0.0, 12.1), (1.7, 11.8)),
+        ((3.4, f + 2.6), (3.55, f + 4.3), (3.7, f + 6.1)),   # between the curled fingers
+        ((9.0, f + 4.4), (9.1, f + 5.7), (9.1, f + 7.1)),
+        ((13.75, f + 6.1), (13.75, f + 7.1), (13.65, f + 8.1)),
+        ((-2.9, f + 6.6), (-4.0, f + 7.5), (-5.2, f + 8.0)),  # thumb crease
+    ]
+    for dy, rgba in ((u, (1, 1, 1, 0.38)), (0.0, STEEL_LINE + (0.55,))):
+        ctx.set_source_rgba(*rgba)
+        ctx.set_line_width(0.9 * u)
+        ctx.set_line_cap(1)          # round
+        for a, b, c in lines:
+            ctx.move_to(a[0], a[1] + dy)
+            ctx.curve_to(b[0], b[1] + dy, b[0], b[1] + dy, c[0], c[1] + dy)
+            ctx.stroke()
+    # the cuff seam: a dark groove with a bright bevel under it
+    ctx.set_line_width(1.0 * u)
+    ctx.set_source_rgba(*STEEL_LINE, 0.7)
+    ctx.move_to(-0.1, f + 14.6)
+    ctx.line_to(15.6, f + 14.6)
+    ctx.stroke()
+    ctx.set_source_rgba(1, 1, 1, 0.45)
+    ctx.move_to(0.1, f + 14.6 + 1.1 * u)
+    ctx.line_to(15.4, f + 14.6 + 1.1 * u)
+    ctx.stroke()
+    for cx, cy in ((4.8, f + 11.2), (11.0, f + 11.6)):     # rivets on the back of the hand
+        ctx.arc(cx, cy, 1.15, 0, 2 * math.pi)
+        ctx.set_source_rgba(*STEEL_LINE, 0.55)
+        ctx.fill()
+        ctx.arc(cx - 0.25, cy - 0.25, 0.75, 0, 2 * math.pi)
+        ctx.set_source_rgba(*STEEL_LIGHT, 0.95)
+        ctx.fill()
+
+
+def _steel_gradient(cairo_mod):
+    g = cairo_mod.LinearGradient(-6.0, 2.0, 16.0, 35.0)
+    g.add_color_stop_rgb(0.0, *STEEL_LIGHT)
+    g.add_color_stop_rgb(0.22, 0.97, 0.98, 0.99)      # a soft sheen across the knuckles
+    g.add_color_stop_rgb(0.52, *STEEL_MID)
+    g.add_color_stop_rgb(1.0, *STEEL_DARK)
+    return g
+
+
+def _hand_space(ctx, tx, ty, k):
+    ctx.translate(tx, ty)
+    ctx.rotate(HAND_TILT)
+    ctx.scale(k, k)
+
+
+def draw_hand(ctx, tx, ty, rgb, scale=1.0, k=None, simple=False):
+    """The steel hand with its fingertip at (tx, ty) (logical px).  ``scale``: press animation;
+    ``k``: design units -> px (default HAND_K); ``simple``: no shadow / glow / engraving (small
+    sizes, e.g. the banner glyph)."""
+    import cairo
+    k = (HAND_K if k is None else k) * scale
+    u = 1.0 / k
+    if not simple:
+        # accent glow, then a soft drop shadow (several widening passes), under the hand
+        ctx.save()
+        _hand_space(ctx, tx, ty, k)
+        _hand_outline(ctx)
+        ctx.set_line_join(1)
+        for w, a in ((8.0, 0.03), (6.5, 0.04), (5.0, 0.05), (3.6, 0.06), (2.2, 0.07)):
+            ctx.set_source_rgba(rgb[0], rgb[1], rgb[2], a)
+            ctx.set_line_width(w * u)
+            ctx.stroke_preserve()
+        ctx.new_path()
+        ctx.restore()
+        ctx.save()
+        ctx.translate(1.0, 2.0)
+        _hand_space(ctx, tx, ty, k)
+        _hand_outline(ctx)
+        for w, a in ((4.5, 0.03), (3.5, 0.035), (2.5, 0.04), (1.5, 0.05)):
+            ctx.set_source_rgba(0, 0, 0, a)
+            ctx.set_line_width(w * u)
+            ctx.stroke_preserve()
+        ctx.set_source_rgba(0, 0, 0, 0.26)
+        ctx.fill()
+        ctx.restore()
+    ctx.save()
+    _hand_space(ctx, tx, ty, k)
+    _hand_outline(ctx)
+    ctx.set_source(_steel_gradient(cairo))
+    ctx.fill_preserve()
+    ctx.clip()
+    # bright inner edge along the top-left: the outline shifted down-right (device px), seen
+    # through the clip
+    m = ctx.get_matrix()
+    ctx.set_matrix(m.multiply(cairo.Matrix(x0=0.85, y0=0.85)))
+    _hand_outline(ctx)
+    ctx.set_matrix(m)
+    ctx.set_source_rgba(1, 1, 1, 0.75 if not simple else 0.5)
+    ctx.set_line_width(1.3 * u)
+    ctx.stroke()
+    if not simple:
+        _hand_details(ctx, u)
+    ctx.reset_clip()
+    _hand_outline(ctx)
+    ctx.set_source_rgba(*STEEL_LINE, 0.85)
+    ctx.set_line_width(1.0 * u)
+    ctx.set_line_join(1)
+    ctx.stroke()
+    ctx.restore()
+
+
+def draw_hand_surface(ctx, tx, ty, rgb, scale=1.0):
+    _clear(ctx)
+    draw_hand(ctx, tx, ty, rgb, scale)
+
+
+def hand_rects(tx: float, ty: float, scale: float = 1.0, size: int = HAND_SURF) -> list:
+    """Row spans of the hand's silhouette on a size x size surface (X11 bounding shape without ARGB)."""
+    import cairo
+    surf = cairo.ImageSurface(cairo.FORMAT_A8, size, size)
+    ctx = cairo.Context(surf)
+    ctx.set_antialias(cairo.ANTIALIAS_NONE)
+    _hand_space(ctx, tx, ty, HAND_K * scale)
+    _hand_outline(ctx)
+    ctx.set_source_rgba(0, 0, 0, 1)
+    ctx.fill()
+    surf.flush()
+    data, stride = surf.get_data(), surf.get_stride()
+    out = []
+    for y in range(size):
+        row = data[y * stride:y * stride + size]
+        x = 0
+        while x < size:
+            if row[x] >= 128:
+                x0 = x
+                while x < size and row[x] >= 128:
+                    x += 1
+                out.append((x0, y, x - x0, 1))
+            else:
+                x += 1
+    return out
+
+
+def draw_hand_opaque(ctx, w, h, tx, ty, scale=1.0):
+    """X11 without compositing: flat steel inside the silhouette's bounding shape, dark outline."""
+    ctx.set_source_rgb(*STEEL_MID)
+    ctx.paint()
+    ctx.save()
+    _hand_space(ctx, tx, ty, HAND_K * scale)
+    _hand_outline(ctx)
+    ctx.restore()
+    ctx.set_source_rgb(*STEEL_LINE)
+    ctx.set_line_width(2.0)
+    ctx.stroke()
+
+
 # --------------------------------------------------------------------------- state machine
 class Model:
     """Backend-independent indicator state.  All times are monotonic seconds passed in."""
@@ -676,6 +998,8 @@ class Model:
         self.hold_t0 = None
         self.hover = False
         self._file_check_at = 0.0
+        self.hand = None            # (nx, ny): the AI's pointer, while a steel hand is shown there
+        self.hand_t0 = -1e9         # last click ("press" animation)
 
     # -- queries
     @property
@@ -714,6 +1038,12 @@ class Model:
     def live_ripples(self, now) -> list:
         return [r for r in self.ripples if 0 <= now - r[2] < RIPPLE_S]
 
+    def hand_scale(self, now) -> float:
+        return press_scale(now - self.hand_t0)
+
+    def hand_pressing(self, now) -> bool:
+        return self.hand is not None and 0 <= now - self.hand_t0 < HAND_PRESS_S
+
     # -- transitions
     def _activate(self, now):
         if self.phase != ACTIVE:
@@ -746,6 +1076,16 @@ class Model:
             self.ripples.append((nx, ny, now + 0.11 * i))
         self.ripples = self.ripples[-8:]
 
+    def hand_at(self, nx, ny, press=False, now=0.0) -> bool:
+        """The AI's pointer is at (nx, ny): the steel hand follows it (only while active: never while
+        stopped, never brought back by a late update after a fade)."""
+        if self.phase != ACTIVE:
+            return False
+        self.hand = (nx, ny)
+        if press:
+            self.hand_t0 = now
+        return True
+
     def refresh(self, now):
         if self.phase == ACTIVE:
             self.idle_at = max(self.idle_at, now + self.idle_s)
@@ -765,6 +1105,7 @@ class Model:
         self.stopped_until = now + self.stopped_s
         self.hold_t0 = None
         self.ripples = []
+        self.hand = None
 
     def _fade(self, now):
         if self.phase in (ACTIVE, STOPPED):
@@ -776,6 +1117,7 @@ class Model:
     def _hide(self):
         self.phase = HIDDEN
         self.ripples, self.hold_t0, self.hover = [], None, False
+        self.hand = None
 
     def press(self, now):
         """Human pressed the banner button.  -> 'user_stop' | 'hold' | None."""
@@ -846,7 +1188,7 @@ class Model:
             c.append(self.stopped_until - now)
         elif self.phase == FADING:
             c.append(1.0 / ANIM_FPS if anim else 0.0)
-        if self.ripples or self.hold_t0 is not None:
+        if self.ripples or self.hold_t0 is not None or self.hand_pressing(now):
             c.append(1.0 / ANIM_FPS)
         return max(0.0, min(c))
 
@@ -895,6 +1237,7 @@ class Controller:
         self.capture = False
         self.capture_until = 0.0
         self.hitboxes: list = []
+        self.hand_on = hand_enabled()
 
     # -- output
     def emit(self, obj) -> bool:
@@ -951,6 +1294,11 @@ class Controller:
             x, y = _num01(m.get("x")), _num01(m.get("y"))
             if x is not None and y is not None:
                 mod.ripple(x, y, m.get("count", 1), now)
+        elif t == "hand":
+            x, y = _num01(m.get("x")), _num01(m.get("y"))
+            if not self.hand_on or x is None or y is None:
+                return
+            mod.hand_at(x, y, bool(m.get("press")), now)
         elif t == "refresh":
             mod.refresh(now)
         elif t == "idle":
@@ -1098,11 +1446,21 @@ class Controller:
         cands += [banner_markup(dict(base, title=S[k], hint=None))
                   for k in ("stopped_user", "stopped_user_nofile", "stopped_file", "disabled")]
         text_w = max(te.measure(c) for c in cands)
-        btn_w = max(te.measure("<b>%s</b>" % _esc(S[k]), FONT_PX - 1) for k in ("stop", "resume"))
+        btn_w = max(te.measure("<b>%s</b>" % _esc(S["stop"]), FONT_PX - 1) + STOP_GLYPH + STOP_GAP,
+                    te.measure("<b>%s</b>" % _esc(S["resume"]), FONT_PX - 1))
         return banner_layout(text_w, btn_w, out_w)
 
     def color(self):
         return STOPPED_RGB if self.model.shown_state() == STOPPED else self.accent
+
+    def hand_view(self, now):
+        """(nx, ny, press scale) of the steel hand to draw, or None."""
+        mod = self.model
+        if not self.hand_on or mod.hand is None or mod.phase == HIDDEN or self.capture:
+            return None
+        if mod.shown_state() != ACTIVE:
+            return None
+        return mod.hand[0], mod.hand[1], round(mod.hand_scale(now), 3)
 
 
 # --------------------------------------------------------------------------- Wayland backend
@@ -1611,6 +1969,8 @@ class WlOverlay:
             if position() == "bottom":
                 return 2, (lay["w"], lay["h"]), (0, 0, BANNER_MARGIN, 0)
             return 1, (lay["w"], lay["h"]), (BANNER_MARGIN, 0, 0, 0)
+        if role == "hand":
+            return 1 | 4, (HAND_SURF, HAND_SURF), (0, 0, 0, 0)  # margins set per position
         return 1 | 4, (RIPPLE_SIZE, RIPPLE_SIZE), (0, 0, 0, 0)  # ripple: margins set per frame
 
     def _create(self, o, role):
@@ -1772,6 +2132,13 @@ class WlOverlay:
         vkey = ctl.view_key(view)
         u = union_rect([o.rect() for o in self._ready_outputs()])
         live = m.live_ripples(now)
+        hv = ctl.hand_view(now)
+        hand_out = None
+        if hv and u:
+            hg = from_norm(hv[0], hv[1], u)
+            outs = self._ready_outputs()
+            i = output_at(hg[0], hg[1], [o.rect() for o in outs])
+            hand_out = outs[i] if i is not None else None
         for o in self._ready_outputs():
             if o.lay is None:
                 self._layout_changed()
@@ -1789,9 +2156,12 @@ class WlOverlay:
                         mine.append((gx - r[0], gy - r[1], t0))
             if mine and "ripple" not in o.surfs:
                 self._create(o, "ripple")
+            if hand_out is o and "hand" not in o.surfs:
+                self._create(o, "hand")
             for role, s in list(o.surfs.items()):
                 if not s.configured:
                     continue
+                moved = False
                 if role in SIDES:
                     key = ("strip", color, s.cw, s.ch, self._scale(s), r[2], r[3])
                     alpha = balpha
@@ -1801,6 +2171,22 @@ class WlOverlay:
                     alpha = fade
                     lay = o.lay
                     draw = lambda ctx, lay=lay: draw_banner(ctx, lay, view, self.te)  # noqa: E731
+                elif role == "hand":
+                    alpha = fade
+                    if hand_out is o:
+                        sx, sy, tx, ty = hand_origin(hg[0] - r[0], hg[1] - r[1], r[2], r[3])
+                        # the drawing depends on the fingertip inside the surface and the press only:
+                        # a plain move is a margin change + commit, no repaint
+                        tx, ty = round(tx * 2) / 2.0, round(ty * 2) / 2.0
+                        key = ("hand", tx, ty, hv[2], ctl.accent, s.cw, s.ch, self._scale(s))
+                        if s.margin != (sy, 0, 0, sx):
+                            s.margin = (sy, 0, 0, sx)
+                            self.w.send(s.lsid, 3, struct.pack("<iiii", *s.margin))
+                            moved = True
+                        draw = lambda ctx, tx=tx, ty=ty, sc=hv[2]: draw_hand_surface(ctx, tx, ty, ctl.accent, sc)  # noqa: E731
+                    else:
+                        key = ("hand-empty",)
+                        draw = _clear
                 else:
                     alpha = fade
                     if mine:
@@ -1818,9 +2204,13 @@ class WlOverlay:
                         draw = _clear
                 if s.key != key:
                     self._paint(s, draw, key, alpha)
-                elif s.am and (s.alpha_sent is None or abs(s.alpha_sent - alpha) > 1.0 / 128):
-                    self._alpha_req(s, alpha)
-                    self.w.send(s.sid, 6)
+                else:
+                    commit = moved
+                    if s.am and (s.alpha_sent is None or abs(s.alpha_sent - alpha) > 1.0 / 128):
+                        self._alpha_req(s, alpha)
+                        commit = True
+                    if commit:
+                        self.w.send(s.sid, 6)
 
     # -- capture handshake
     def hide_for_capture(self, done):
@@ -2091,6 +2481,8 @@ class GtkOverlay(_GLibLoop):
             win.set_visual(self.rgba)
         if role == "ripple":
             x, y, w, h = self.mons[mi][0], self.mons[mi][1], RIPPLE_SIZE, RIPPLE_SIZE
+        elif role == "hand":
+            x, y, w, h = self.mons[mi][0], self.mons[mi][1], HAND_SURF, HAND_SURF
         else:
             x, y, w, h = self._geom(mi, role)
         win.set_default_size(w, h)
@@ -2168,6 +2560,18 @@ class GtkOverlay(_GLibLoop):
                 ctx.paint_with_alpha(fade)
             else:
                 draw_banner(ctx, self.lays[mi], self.ctl.banner_view(now), self.te, opaque=not self.argb)
+        elif role == "hand":
+            tx, ty, sc = getattr(win, "hand", (HAND_TIP_AT[0], HAND_TIP_AT[1], 1.0))
+            if not self.argb:
+                draw_hand_opaque(ctx, HAND_SURF, HAND_SURF, tx, ty, sc)
+            elif fade < 1.0:
+                ctx.push_group()
+                draw_hand_surface(ctx, tx, ty, self.ctl.accent, sc)
+                ctx.pop_group_to_source()
+                _clear(ctx)
+                ctx.paint_with_alpha(fade)
+            else:
+                draw_hand_surface(ctx, tx, ty, self.ctl.accent, sc)
         else:
             items = getattr(win, "items", [])
             if self.argb:
@@ -2204,6 +2608,11 @@ class GtkOverlay(_GLibLoop):
             return
         u = union_rect(self.mons)
         live = m.live_ripples(now)
+        hv = self.ctl.hand_view(now)
+        hand_mi, hg = None, None
+        if hv and u:
+            hg = from_norm(hv[0], hv[1], u)
+            hand_mi = output_at(hg[0], hg[1], self.mons)
         for mi, r in enumerate(self.mons):
             for role in SIDES + ("banner",):
                 win = self.wins.get((mi, role)) or self._mk(mi, role)
@@ -2240,6 +2649,36 @@ class GtkOverlay(_GLibLoop):
                 rw.queue_draw()
             elif rw is not None and rw.get_visible():
                 rw.hide()
+            self._render_hand(mi, r, hg if hand_mi == mi else None, hv, m.fade_alpha(now))
+
+    def _render_hand(self, mi, r, hg, hv, fade):
+        """The steel hand's window on monitor ``mi``: moved / redrawn only when something changed."""
+        hw = self.wins.get((mi, "hand"))
+        if hg is None:
+            if hw is not None and hw.get_visible():
+                hw.hide()
+            return
+        hw = hw or self._mk(mi, "hand")
+        sx, sy, tx, ty = hand_origin(hg[0] - r[0], hg[1] - r[1], r[2], r[3])
+        pos = (r[0] + sx, r[1] + sy)
+        if getattr(hw, "pos", None) != pos:
+            hw.move(*pos)
+            hw.pos = pos
+        tx, ty = round(tx * 2) / 2.0, round(ty * 2) / 2.0
+        look = (tx, ty, hv[2])
+        if getattr(hw, "hand", None) != look:
+            hw.hand = look
+            if not self.argb:
+                rects = hand_rects(tx, ty, hv[2]) or [(0, 0, 1, 1)]
+                hw.shape_combine_region(self.cairo.Region([self.cairo.RectangleInt(*q) for q in rects]))
+            hw.queue_draw()
+        key = round(fade, 2) if self.argb else 1
+        if self._keys.get((mi, "hand")) != key:
+            self._keys[(mi, "hand")] = key
+            hw.queue_draw()
+        if not hw.get_visible():
+            hw.show()
+            hw.get_window().raise_()
 
     def hide_for_capture(self, done):
         self.capture = True
@@ -2739,6 +3178,33 @@ class Client:
                 self._dead = True
                 self._cv.notify_all()
             return False
+
+    def try_send(self, obj) -> bool:
+        """A non-critical command (the hand's position during a glide): written only if that can be
+        done at once, else dropped -- never waits for the pipe or for another sender, and a full pipe
+        is not taken for a stuck helper here (the next critical command decides that)."""
+        if not self.alive:
+            return False
+        data = (json.dumps(obj, separators=(",", ":")) + "\n").encode()
+        if len(data) > 512:              # PIPE_BUF: only short lines are written atomically
+            return False
+        if not self._wlock.acquire(blocking=False):
+            return False
+        try:
+            fd = self.proc.stdin.fileno()
+            try:
+                n = os.write(fd, data)
+            except BlockingIOError:
+                self.dropped = getattr(self, "dropped", 0) + 1
+                return False
+            return n == len(data)        # (a pipe write <= PIPE_BUF is all or nothing)
+        except (OSError, ValueError):
+            with self._cv:
+                self._dead = True
+                self._cv.notify_all()
+            return False
+        finally:
+            self._wlock.release()
 
     def _stuck(self):
         self.stuck = True

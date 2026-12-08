@@ -541,6 +541,31 @@ class InputController:
         _instances.add(self)
 
     # ------------------------------------------------------------- hooks --
+    _motion_hook = None
+    _pos_v = None
+
+    @property
+    def _pos(self):
+        """Last pointer position we moved to or learned (normalized); every change is reported to
+        the motion hook (see set_motion_hook)."""
+        return self._pos_v
+
+    @_pos.setter
+    def _pos(self, p):
+        self._pos_v = p
+        fn = self._motion_hook
+        if fn is not None and p is not None:
+            try:
+                fn(p)
+            except Exception:  # noqa: BLE001 - a display hook must never disturb input
+                pass
+
+    def set_motion_hook(self, fn) -> None:
+        """fn((nx, ny)) on every pointer position change, glide samples included (the on-screen
+        indicator's hand follows the pointer).  Called on the input thread: must be fast and never
+        block (the server rate-limits and drops)."""
+        self._motion_hook = fn
+
     def set_abort_check(self, fn) -> None:
         """fn() -> truthy when the human engaged the kill switch (cheap, polled ~every 20 ms)."""
         self._abort_check = fn

@@ -194,6 +194,9 @@ def _inp():
         hook = getattr(ctl, "set_hover_hooks", None)
         if callable(hook):
             hook(hold=_hover_hold, release_ok=_focus_back_wait)
+        hook = getattr(ctl, "set_motion_hook", None)
+        if callable(hook):
+            hook(_hand_motion)          # the indicator's steel hand follows the glide
         _INPUT = ctl
     return _INPUT
 
@@ -860,6 +863,74 @@ def _guard(n, W, H, what="target"):
                 "the content so your target is elsewhere.")
 
 
+# the steel hand at the AI's pointer: positions during a pointer action's glide, rate-limited and
+# dropped (never waited for) when the helper's pipe is busy; the final position (and a click's
+# "press") is sent once the action succeeded, with the other indicator effects (Res.fx)
+POINTER_ACTIONS = frozenset({"left_click", "right_click", "middle_click", "double_click", "triple_click",
+                             "mouse_move", "left_click_drag", "left_mouse_down", "left_mouse_up", "scroll"})
+_HAND = {"armed": False, "rl": None, "on": None}
+
+
+def _hand_on():
+    if _HAND["on"] is None:
+        try:
+            from . import indicator
+            _HAND["on"] = indicator.hand_enabled()
+        except Exception:
+            _HAND["on"] = False
+    return _HAND["on"] and _ind_mode() != "off"
+
+
+def _hand_rl():
+    if _HAND["rl"] is None:
+        from . import indicator
+        _HAND["rl"] = indicator.RateLimiter()
+    return _HAND["rl"]
+
+
+def _hand_arm(on):
+    _HAND["armed"] = bool(on) and _hand_on()
+    if _HAND["armed"]:
+        _hand_rl().reset()           # a new pointer action: its first position always goes out
+
+
+def _hand_motion(p):
+    """(input thread, every glide sample) -> at most HAND_RATE_HZ non-blocking sends."""
+    if not _HAND["armed"] or p is None:
+        return
+    try:
+        v = (round(float(p[0]), 5), round(float(p[1]), 5))
+        if not _hand_rl().offer(v, time.monotonic()):
+            return
+        c = _indicator(start=False)
+        if c is not None and getattr(c, "backend", None) != "notification":
+            fn = getattr(c, "try_send", None) or c.send
+            fn({"t": "hand", "x": v[0], "y": v[1]})
+    except Exception:  # noqa: BLE001 - a cosmetic hook must never disturb input
+        pass
+
+
+def _hand_fx(nx, ny, press=False):
+    """Res.fx entry: the hand's final position after a pointer action (with a press on a click)."""
+    m = {"t": "hand", "x": round(nx, 5), "y": round(ny, 5)}
+    if press:
+        m["press"] = 1
+    return m
+
+
+def _send_fx(fx):
+    if fx.get("t") == "hand":
+        c = _indicator(start=False)
+        if not _hand_on() or c is None or getattr(c, "backend", None) == "notification":
+            return                       # (GNOME notification mode: no overlay, no hand)
+        v = (fx["x"], fx["y"])
+        if not fx.get("press") and _hand_rl().flush(time.monotonic(), v) is None:
+            return                       # the glide already delivered exactly this position
+        if fx.get("press"):
+            _hand_rl().flush(time.monotonic(), v)
+    _ind_send(fx, start=False)
+
+
 def _ind_shutdown():
     c = _IND["client"]
     _IND["client"] = None
@@ -902,7 +973,7 @@ def _click(a, button, count, label):
     _ptr_inp().click(nx, ny, button=button, count=count, modifiers=mods, at_cursor=p is None)
     where = f"at ({_fmt(p[0])}, {_fmt(p[1])})" if p else "at the current cursor position"
     return Res(f"{label} {where}" + (f" holding {'+'.join(mods)}" if mods else "") + ".", mutating=True,
-               fx=[{"t": "ripple", "x": nx, "y": ny, "count": count}])
+               fx=[_hand_fx(nx, ny, press=True), {"t": "ripple", "x": nx, "y": ny, "count": count}])
 
 
 def _a_mouse_move(a):
@@ -913,7 +984,7 @@ def _a_mouse_move(a):
     n = _norm(p[0], p[1], W, H)
     _guard(n, W, H, "pointer target")
     _ptr_inp().move(*n)
-    return Res(f"Moved mouse to ({_fmt(p[0])}, {_fmt(p[1])}).", mutating=True)
+    return Res(f"Moved mouse to ({_fmt(p[0])}, {_fmt(p[1])}).", mutating=True, fx=[_hand_fx(*n)])
 
 
 def _a_drag(a):
@@ -928,7 +999,7 @@ def _a_drag(a):
     _ptr_inp().drag(sx, sy, ex, ey, button="left", duration=0.5, at_cursor=sp is None)
     s = f"({_fmt(sp[0])}, {_fmt(sp[1])})" if sp else "the current cursor position"
     return Res(f"Dragged from {s} to ({_fmt(end[0])}, {_fmt(end[1])}).", mutating=True,
-               fx=[{"t": "ripple", "x": ex, "y": ey}])
+               fx=[_hand_fx(ex, ey), {"t": "ripple", "x": ex, "y": ey}])
 
 
 def _a_down_up(down):
@@ -948,7 +1019,7 @@ def _a_down_up(down):
         if p is not None:
             inp.move(*n)
         (inp.button_down if down else inp.button_up)("left")
-        fx = [{"t": "ripple", "x": n[0], "y": n[1]}] if n is not None else []
+        fx = [_hand_fx(n[0], n[1], press=down), {"t": "ripple", "x": n[0], "y": n[1]}] if n is not None else []
         return Res(f"Left mouse button {'pressed' if down else 'released'}.", mutating=True, fx=fx)
     return f
 
@@ -973,7 +1044,7 @@ def _a_scroll(a):
     dy = {"up": -amt, "down": amt}.get(d, 0)
     sent = _ptr_inp().scroll(nx, ny, dx=dx, dy=dy, at_cursor=sp is None)
     return Res(_scroll_text(d, amt, note, sent, _scroll_compositor()), mutating=True,
-               fx=[{"t": "ripple", "x": nx, "y": ny}])
+               fx=[_hand_fx(nx, ny), {"t": "ripple", "x": nx, "y": ny}])
 
 
 def _scroll_compositor():
@@ -1232,12 +1303,15 @@ def run_action(a):
         _kill_first_sight()
     if act not in READONLY_ACTIONS and not (act in RELEASE_ACTIONS and kill_reason()):
         _ind_for_action(act, a)
+        _hand_arm(act in POINTER_ACTIONS)
     try:
         res = ACTIONS[act](a)
+        _hand_arm(False)
         for fx in res.fx:
-            _ind_send(fx, start=False)
+            _send_fx(fx)
         return res
     except Stopped as e:
+        _HAND["armed"] = False
         _safe_release()
         if e.reason == "stop":
             _ind_stopped()
@@ -1245,6 +1319,7 @@ def run_action(a):
     except ActionError:
         raise
     except Exception as e:
+        _HAND["armed"] = False
         if getattr(e, "steelhand_abort", False):
             _safe_release()
             err = _interrupt(f"during {act} (interrupted mid-action)")
@@ -1260,6 +1335,8 @@ def run_action(a):
         if not note and getattr(e, "release", None):              # a drag the controller already cancelled
             note, msg = _release_note(e.release), getattr(e, "reason", msg)
         raise ActionError(f"{act} failed: {type(e).__name__}: {msg}" + (f" {note}" if note else ""))
+    finally:
+        _HAND["armed"] = False
 
 
 def _release_note(info):
