@@ -265,14 +265,60 @@ def output_layout(timeout: float = 1.0) -> list[dict]:
         w.close()
 
 
+# Compositors whose cursor sessions are wlroots' (types/ext_image_capture_source_v1): `enter` is sent
+# exactly while the output shows the pointer as a HARDWARE cursor.  When wlroots draws software
+# cursors instead (WLR_NO_HARDWARE_CURSORS=1, or -- seen on sway 1.12 / wlroots 0.20.2 -- for the rest
+# of the session after one screenshot with the cursor painted in, e.g. `grim -c`), no session gets
+# `enter` and every session keeps repeating the LAST hardware-cursor position: frozen, not current.
+WLROOTS_CURSOR_SESSIONS = ("sway", "swayfx", "labwc", "river", "wayfire", "dwl", "mango", "scroll")
+
+
+def pick_cursor(results, strict: bool):
+    """Which cursor-session answer is the pointer?  results: [(output, {"in": bool, "pos": (x, y)})]
+    with only the sessions that reported a position.  -> (output, (px, py), entered, inside, reason):
+    output None when no answer can be trusted (reason says why).
+
+    The session of the output the pointer is on gets `enter`; some compositors (sway 1.12) also send
+    every OTHER output's session a stale in-range `position` (where the pointer last was on it), so
+    `enter` decides, and a position inside the output only breaks ties.  Without any `enter`:
+    ``strict`` (the compositor is known to send it) -> nothing is current; otherwise (a compositor
+    that may never send `enter`) the best position, preferring one inside its output, as before."""
+    best = None
+    for o, st in results:
+        bw, bh = o.buffer_size()
+        px, py = st["pos"]
+        inside = 0 <= px < bw and 0 <= py < bh
+        rank = (bool(st.get("in")), inside)
+        if best is None or rank > best[0]:
+            best = (rank, o, (px, py))
+    if best is None:
+        return None, None, False, False, "no output reported a cursor position"
+    (entered, inside), o, pos = best
+    if not entered:
+        if strict:
+            return (None, None, False, inside,
+                    "the compositor reports the pointer on no output (it draws a software cursor, or the "
+                    "pointer is hidden); its cursor positions are stale")
+    return o, pos, entered, inside, ""
+
+
 class CursorLocator:
     """Where is the pointer?  ``query()`` -> (nx, ny) normalized over the union of all outputs
     (the full-desktop screenshot), or None.  Raises ``Unavailable`` from the constructor when the
     compositor lacks the protocols (GNOME, older compositors)."""
 
+    enter_seen = False       # (class defaults: set per instance in __init__)
+    strict_enter = False
+    last_reason = ""
+
     def __init__(self, timeout: float = 0.06):
         import threading
         self.timeout = timeout
+        # a compositor that sends `enter` (seen once on this connection, or wlroots) never reports a
+        # current position without it: positions without `enter` are then stale (see pick_cursor)
+        self.enter_seen = False
+        self.strict_enter = env.compositor() in WLROOTS_CURSOR_SESSIONS
+        self.last_reason = ""
         self.w = Wl()
         g = self.w.globals
         missing = [i for i in (ICM, OSM, "wl_seat") if i not in g]
@@ -422,6 +468,7 @@ class CursorLocator:
             def on_cs(op, body, st=st):
                 if op == 0:
                     st["in"] = True
+                    self.enter_seen = True
                 elif op == 1:
                     st.pop("in", None)
                     st.pop("pos", None)
@@ -437,6 +484,7 @@ class CursorLocator:
                 self.w.send(cs, 0)    # ext_image_copy_capture_cursor_session_v1.destroy
                 self.w.send(src, 0)   # ext_image_capture_source_v1.destroy
         if not ok:
+            self.last_reason = "the compositor did not answer in time"
             return None
         u = None
         rects = [o.rect() for o in self.outs.values() if o.done and o.rect()]
@@ -446,22 +494,13 @@ class CursorLocator:
             x1 = max(r[0] + r[2] for r in rects)
             y1 = max(r[1] + r[3] for r in rects)
             u = (x0, y0, x1 - x0, y1 - y0)
-        # The session of the output the pointer is on gets `enter`; some compositors (sway 1.12) also send
-        # every OTHER output's session a stale in-range `position` (where the pointer last was on it),
-        # so `enter` decides, and a position inside the output only breaks ties.
-        best = None
-        for o, _src, _cs, st in sess:
-            if "pos" not in st:
-                continue
-            bw, bh = o.buffer_size()
-            px, py = st["pos"]
-            inside = 0 <= px < bw and 0 <= py < bh
-            rank = (bool(st.get("in")), inside)
-            if best is None or rank > best[0]:
-                best = (rank, o, px, py, bw, bh)
-        if best is None or u is None or u[2] <= 0 or u[3] <= 0:
+        o, pos, _entered, _inside, why = pick_cursor(
+            [(o, st) for o, _src, _cs, st in sess if "pos" in st], self.strict_enter or self.enter_seen)
+        self.last_reason = why
+        if o is None or u is None or u[2] <= 0 or u[3] <= 0:
             return None
-        (_entered, _inside), o, px, py, bw, bh = best
+        px, py = pos
+        bw, bh = o.buffer_size()
         ox, oy, lw, lh = o.rect()
         gx = ox + min(max(px, 0), bw - 1) * lw / float(bw)
         gy = oy + min(max(py, 0), bh - 1) * lh / float(bh)

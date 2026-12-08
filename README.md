@@ -149,7 +149,12 @@ to (if you moved the mouse meanwhile, the first step jumps back to that point).
 Reading the real cursor position: X11 uses `XQueryPointer`; on Wayland an
 `ext-image-copy-capture-v1` cursor session is used (COSMIC, recent wlroots, Hyprland) where the
 compositor offers it; on KDE it is read through KWin scripting and on GNOME through the optional
-extension. `STEELHAND_POINTER_QUERY=0` disables the query.
+extension. `STEELHAND_POINTER_QUERY=0` disables the query. On wlroots compositors (sway, labwc, ...)
+that cursor session only reports a hardware cursor: when the compositor draws a software cursor
+(`WLR_NO_HARDWARE_CURSORS=1`, or on sway 1.12 for the rest of the session after one screenshot taken
+with the cursor painted in, such as `grim -c`) its positions are frozen, so Steel Hand treats the
+position as unknown there (glides start from the last position it moved to, and the multi-monitor
+landing check relies on the stored calibration) instead of refusing every pointer action.
 
 Flatpak and Snap sandboxes are detected but not specially supported. Please report what works and
 what does not.

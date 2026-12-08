@@ -465,6 +465,93 @@ class TestActiveOutputPointer(unittest.TestCase):
         self.done(c)
 
 
+class TestGlobalLandingWithStaleCursor(unittest.TestCase):
+    """wlroots (sway) maps the device onto the whole layout ("global" model); the landing check reads the
+    compositor's cursor.  sway 1.12 with software cursors (after `grim -c`, or WLR_NO_HARDWARE_CURSORS)
+    keeps reporting a frozen position: the locator then answers None, and actions must work and land
+    exactly instead of being refused forever; a wrong reading that does get through refuses the press
+    and does not drag the on-screen hand to it."""
+
+    MONS = [{"name": "Virtual-1", "logical": [0, 0, 1280, 800], "pixel": [0, 0, 1280, 800], "scale": 1.0},
+            {"name": "Virtual-2", "logical": [1280, 0, 1024, 768], "pixel": [1280, 0, 1024, 768], "scale": 1.0}]
+
+    def setUp(self):
+        os.environ.pop("STEELHAND_POINTER_INSTANT", None)
+        self.data = {"version": 2, "model": "global", "device_to_logical": [[2304, 0, 0], [0, 800, 0]],
+                     "monitors": [dict(m, samples=16, residual_px=0.0) for m in self.MONS],
+                     "image": [2304, 800], "samples": 32, "rejected_outliers": [], "max_residual_px": 0.0,
+                     "fingerprint": "fp", "backend": "uinput"}
+
+    def controller(self, provider):
+        comp = {"pos": [100.0, 100.0], "abs": [0, 0], "log": []}
+
+        def on_abs(events):
+            for ty, code, v in events:
+                if ty == ui.EV_ABS:
+                    comp["abs"][0 if code == ui.ABS_X else 1] = v
+                    comp["pos"] = [comp["abs"][0] / 65536 * 2304, comp["abs"][1] / 65536 * 800]
+                elif ty == ui.EV_KEY and v == 1:
+                    comp["log"].append(tuple(comp["pos"]))
+        c = InputController(backend="uinput", position_provider=None)
+        c._backend, c._backend_why = "uinput", "test"
+        c._ptr = Dev(on_abs)
+        c._kbd = Dev(lambda e: None)
+        k = cal.Calibration(self.data)
+        c._calibration = lambda: k
+        c._active_provider = lambda: provider(comp, k)
+        t = [1000.0]
+        c._clock = lambda: t[0]
+        c._raw_sleep = lambda s: t.__setitem__(0, t[0] + s)
+        hand = []
+        c.set_motion_hook(hand.append)
+        return c, k, comp, hand
+
+    def targets(self):
+        pts = []
+        for i in range(10):
+            pts.append(((100 + 100 * i) / 2304, (80 + 60 * i) / 800))          # Virtual-1
+            pts.append(((1300 + 95 * i) / 2304, (60 + 65 * i) / 800))          # Virtual-2
+        return pts
+
+    def test_unreadable_cursor_lands_on_both_monitors(self):
+        c, k, comp, hand = self.controller(lambda comp, k: None)
+        for nx, ny in self.targets():
+            c.click(nx, ny)
+            got = comp["log"][-1]
+            self.assertAlmostEqual(got[0], nx * 2304, delta=0.1)
+            self.assertAlmostEqual(got[1], ny * 800, delta=0.1)
+            self.assertEqual(hand[-1], (nx, ny))
+        self.assertEqual(len(comp["log"]), 20)
+        c._ptr = c._kbd = None
+        c.close()
+
+    def test_fresh_cursor_reading_passes(self):
+        def fresh(comp, k):
+            x, y = comp["pos"]
+            mon = "Virtual-1" if x < 1280 else "Virtual-2"
+            return (mon, k.norm_from_logical(x, y, mon), (x, y))
+        c, k, comp, hand = self.controller(fresh)
+        for nx, ny in self.targets():
+            c.click(nx, ny)
+        self.assertEqual(len(comp["log"]), 20)
+        c._ptr = c._kbd = None
+        c.close()
+
+    def test_stale_reading_refuses_and_leaves_the_hand_alone(self):
+        stale = ("Virtual-1", (1257 / 2304, 580 / 800), (1257.0, 580.0))
+        c, k, comp, hand = self.controller(lambda comp, k: stale)
+        nx, ny = 1900 / 2304, 300 / 800
+        with self.assertRaises(InputError) as cm:
+            c.click(nx, ny)
+        self.assertIn("did not land", str(cm.exception))
+        self.assertEqual(comp["log"], [])                          # nothing pressed
+        self.assertNotIn(stale[1], hand)                           # the hand never went to the stale reading
+        self.assertEqual(hand[-1], (nx, ny))                       # it stays where the pointer was sent
+        self.assertEqual(c.position(), stale[1])                   # the next glide starts from the reading
+        c._ptr = c._kbd = None
+        c.close()
+
+
 class FakeResolverMonitors:
     def __init__(self, mons):
         self.mons = mons

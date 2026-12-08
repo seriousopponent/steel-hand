@@ -1793,10 +1793,13 @@ class TestReviewFixes2(unittest.TestCase):
         hand = [x for x in sent[:n] if x[1]["t"] == "hand"]
         glide = [x for x in hand if x[2] == "try"]
         self.assertGreaterEqual(len(glide), 3)                        # it followed the glide ...
+        from steelhand import indicator as ind
+        hz = ind.HAND_RATE_HZ
         gaps = [b[0] - a[0] for a, b in zip(glide, glide[1:])]
-        self.assertGreaterEqual(min(gaps), 1 / 30.0 - 0.004)           # ... at most ~30 updates per second
+        self.assertGreaterEqual(min(gaps), 1 / hz - 0.004)              # ... at most HAND_RATE_HZ per second
         span = glide[-1][0] - glide[0][0]
-        self.assertLessEqual(len(glide), span * 30 + 2)
+        self.assertLessEqual(len(glide), span * hz + 2)
+        self.assertGreaterEqual(len(glide), span * 120 * 0.6)          # ~every glide step (120/s), not 30/s
         # the final position is delivered exactly once (by the glide, else by the action's end)
         self.assertAlmostEqual(hand[-1][1]["x"], 1200.5 / c_w(self.s), places=4)
         self.assertEqual(len([x for x in hand if abs(x[1]["x"] - hand[-1][1]["x"]) < 1e-9

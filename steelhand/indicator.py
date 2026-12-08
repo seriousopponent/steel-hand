@@ -10,8 +10,8 @@ What the human sees while the AI acts:
     this computer - <what it is doing>" with a Stop button;
   * a short ripple wherever the AI clicked / scrolled / dropped;
   * a small steel pointing hand at the AI's pointer while it moves, clicks, drags or scrolls
-    ({"t":"hand","x":nx,"y":ny[,"press":1]} from the server, at most HAND_RATE_HZ per second during
-    a glide, dropped rather than waited for; "press" = a click: the hand dips to 0.9 and back).
+    ({"t":"hand","x":nx,"y":ny[,"press":1]} from the server, one per glide step (capped at HAND_RATE_HZ
+    per second), dropped rather than waited for; "press" = a click: the hand dips to 0.9 and back).
 Clicking Stop creates the kill-switch file (STEELHAND_STOP_FILE, else
 $XDG_CONFIG_HOME/steel-hand/STOP, default ~/.config/steel-hand/STOP) and tells the server at
 once; the banner turns red ("stopped by you") and offers *press-and-hold 1 s* to resume (which
@@ -112,7 +112,10 @@ HAND_TIP_AT = (8, 7)      # where the fingertip sits inside that surface (unclam
 HAND_NUDGE = (2, 1)       # fingertip offset from the pointer: touches it, the system cursor stays readable
 HAND_PRESS_S = 0.16       # one press (down to HAND_PRESS_SCALE and back) on a click
 HAND_PRESS_SCALE = 0.9
-HAND_RATE_HZ = 30         # server side: at most this many position updates per second
+# server side: at most this many position updates per second.  Above the glide's step rate
+# (steelhand.input._GLIDE_HZ = 120) so EVERY glide step is sent: at 30/s the hand showed a position up
+# to 33 ms old and trailed a fast glide by 30..130 px; the cap only thins bursts.
+HAND_RATE_HZ = 240
 STEEL_LIGHT = (0xE9 / 255.0, 0xED / 255.0, 0xF2 / 255.0)
 STEEL_MID = (0x9A / 255.0, 0xA4 / 255.0, 0xB1 / 255.0)
 STEEL_DARK = (0x4B / 255.0, 0x55 / 255.0, 0x63 / 255.0)
@@ -445,8 +448,10 @@ def pill_rects(w: int, h: int) -> list:
 
 def hand_origin(lx: float, ly: float, out_w: int, out_h: int, size: int = HAND_SURF) -> tuple:
     """Pointer at output-local (lx, ly) -> top-left (output-local) of the hand surface, kept on the
-    output, and the fingertip (the hot spot) inside that surface."""
-    tx, ty = lx + HAND_NUDGE[0], ly + HAND_NUDGE[1]
+    output, and the fingertip (the hot spot) inside that surface.  The fingertip snaps to whole pixels,
+    so away from the output's edges it sits at HAND_TIP_AT whatever the position: a glide step is a
+    move of the surface, never a repaint (sub-pixel tips repainted the hand on ~9 of 10 steps)."""
+    tx, ty = round(lx) + HAND_NUDGE[0], round(ly) + HAND_NUDGE[1]
     sx = int(round(min(max(0, tx - HAND_TIP_AT[0]), max(0, out_w - size))))
     sy = int(round(min(max(0, ty - HAND_TIP_AT[1]), max(0, out_h - size))))
     return sx, sy, tx - sx, ty - sy

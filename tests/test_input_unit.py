@@ -278,6 +278,121 @@ class TestPositionProvider(unittest.TestCase):
         done(c)
 
 
+class TestWaylandCursorSessions(unittest.TestCase):
+    """steelhand._wl.CursorLocator: which ext-image-copy-capture cursor session is the pointer.  sway 1.12
+    (wlroots 0.20) sends `enter` only while an output shows a HARDWARE cursor; with software cursors
+    (after `grim -c`, or WLR_NO_HARDWARE_CURSORS=1) every session repeats a frozen old position."""
+
+    class Out:
+        def __init__(self, name, rect):
+            self.name, self._rect, self.done, self.id = name, rect, True, 0
+
+        def rect(self):
+            return self._rect
+
+        def buffer_size(self):
+            return self._rect[2], self._rect[3]
+
+    V1 = Out("Virtual-1", (0, 0, 1280, 800))
+    V2 = Out("Virtual-2", (1280, 0, 1024, 768))
+
+    def test_pick_entered_session(self):
+        from steelhand import _wl
+        o, pos, entered, _inside, why = _wl.pick_cursor(
+            [(self.V1, {"pos": (900, 500)}), (self.V2, {"in": True, "pos": (220, 300)})], strict=True)
+        self.assertEqual((o.name, pos, entered, why), ("Virtual-2", (220, 300), True, ""))
+
+    def test_no_enter_is_stale_where_the_compositor_sends_enter(self):
+        from steelhand import _wl
+        res = [(self.V1, {"pos": (1257, 580)}), (self.V2, {"pos": (532, 620)})]
+        o, _pos, _e, _i, why = _wl.pick_cursor(res, strict=True)
+        self.assertIsNone(o)
+        self.assertIn("software cursor", why)
+        o, *_rest = _wl.pick_cursor(res[:1], strict=True)
+        self.assertIsNone(o)                                  # single output too: frozen, not current
+
+    def test_no_enter_compositor_without_enter(self):
+        from steelhand import _wl
+        o, pos, *_rest = _wl.pick_cursor([(self.V2, {"pos": (10, 20)})], strict=False)
+        self.assertEqual((o.name, pos), ("Virtual-2", (10, 20)))
+        o, pos, *_rest = _wl.pick_cursor([(self.V1, {"pos": (-5, 2)}), (self.V2, {"pos": (10, 20)})],
+                                         strict=False)
+        self.assertEqual((o.name, pos), ("Virtual-2", (10, 20)))     # unchanged: inside wins
+        o, *_rest = _wl.pick_cursor([], strict=False)
+        self.assertIsNone(o)
+
+    def locator(self, script, strict):
+        """A CursorLocator over a fake wire: script = {output name: [(opcode, body)]} sent to each new
+        cursor session (0 enter, 2 position)."""
+        import struct
+        import threading
+        from steelhand import _wl
+        L = object.__new__(_wl.CursorLocator)
+        L.timeout, L.enter_seen, L.strict_enter, L.last_reason, L.last_ms = 0.06, False, strict, "", None
+        L.lock, L.h, L.ptr, L.osm, L.icm = threading.Lock(), {}, 5, 3, 4
+        L.outs = {1: self.V1, 2: self.V2}
+        made = {}
+
+        class W:
+            n = 100
+
+            def new_id(self):
+                W.n += 1
+                return W.n
+
+            def send(self, oid, op, payload=b""):
+                if oid == L.icm and op == 1:                  # get_pointer_cursor_session(cs, src, ptr)
+                    cs, src, _p = struct.unpack("<III", payload)
+                    made[cs] = made.pop(("src", src))
+                elif oid == L.osm and op == 0:                # create_source(src, output)
+                    src, out = struct.unpack("<II", payload)
+                    made[("src", src)] = out
+
+            def sync(self):
+                return 999
+        L.w = W()
+        for k, o in L.outs.items():
+            o.id = k
+
+        def pump(cb, deadline):
+            for cs, out in list(made.items()):
+                if isinstance(cs, int) and cs in L.h:
+                    name = next(o.name for o in L.outs.values() if o.id == out)
+                    for op, body in script.get(name, []):
+                        L.h[cs](op, body)
+            return True
+        L._pump_until = pump
+        return L
+
+    def test_query_detail_sway_software_cursor(self):
+        import struct
+        pos = lambda x, y: (2, struct.pack("<ii", x, y))   # noqa: E731
+        L = self.locator({"Virtual-1": [pos(1257, 580)], "Virtual-2": [pos(532, 620)]}, strict=True)
+        self.assertIsNone(L.query_detail())
+        self.assertIn("stale", L.last_reason)
+        L = self.locator({"Virtual-1": [pos(900, 500)], "Virtual-2": [(0, b""), pos(220, 300)]}, strict=False)
+        d = L.query_detail()
+        self.assertEqual((d["output"], d["global"]), ("Virtual-2", (1500.0, 300.0)))
+        self.assertTrue(L.enter_seen)                       # from now on positions without enter are stale
+        script = {"Virtual-1": [pos(1257, 580)]}
+        L2 = self.locator(script, strict=False)
+        L2.enter_seen = True
+        self.assertIsNone(L2.query_detail())
+
+    def test_controller_reports_why_the_cursor_is_unreadable(self):
+        class Loc:
+            last_reason = "the compositor reports the pointer on no output (software cursor)"
+
+            def query_detail(self):
+                return None
+        c = InputController(backend="uinput")
+        c._locator = Loc()
+        self.assertIsNone(c._locator_detail())
+        self.assertIn("software cursor", c._pos_stats["error"])
+        c._locator = None
+        c.close()
+
+
 class TestClickSeparation(unittest.TestCase):
     def presses(self, c, code=ui.BTN_LEFT):
         return [t for t, v in c._ptr.buttons(code) if v == 1]

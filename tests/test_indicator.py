@@ -1427,6 +1427,29 @@ class TestHandGeometry(unittest.TestCase):
         rl.reset()
         self.assertTrue(rl.offer((1, 1), 5.001))                  # a new action starts afresh
 
+    def test_every_glide_step_is_sent(self):
+        """Hand lag: at 30/s the hand trailed a fast glide by 30..130 px.  Every step of a glide (120/s,
+        with the scheduler's jitter) must go out; only faster bursts are thinned."""
+        from steelhand import input as sh_input
+        self.assertGreaterEqual(ind.HAND_RATE_HZ, 1.5 * sh_input._GLIDE_HZ)
+        path = sh_input.glide_path((0.05, 0.1), (0.95, 0.9))
+        rl = ind.RateLimiter()
+        jitter = (0.0, -0.002, 0.0015, -0.001)
+        sent = [rl.offer((x, y), 10.0 + t + jitter[i % 4]) for i, (x, y, t) in enumerate(path)]
+        self.assertTrue(all(sent), sent)
+        burst = [rl.offer((i, 0), 20.0 + i * 0.0005) for i in range(20)]   # 2000/s: thinned
+        self.assertLess(sum(burst), 5)
+
+    def test_hand_origin_snaps_so_a_glide_never_repaints(self):
+        looks = set()
+        for i in range(200):
+            lx, ly = 300 + i * 3.37, 200 + i * 1.91          # sub-pixel glide samples
+            sx, sy, tx, ty = ind.hand_origin(lx, ly, 2000, 1200)
+            looks.add((tx, ty))
+            self.assertLessEqual(abs(sx + tx - (lx + ind.HAND_NUDGE[0])), 0.5)
+            self.assertLessEqual(abs(sy + ty - (ly + ind.HAND_NUDGE[1])), 0.5)
+        self.assertEqual(looks, {ind.HAND_TIP_AT})
+
     def test_hand_env_switch(self):
         for v, on in (("", True), ("1", True), ("0", False), ("off", False), ("no", False)):
             with mock.patch.dict(os.environ, {"STEELHAND_INDICATOR_HAND": v}):

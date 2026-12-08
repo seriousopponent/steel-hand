@@ -722,10 +722,15 @@ class InputController:
             return None
         self._pos_stats["method"] = self._locator_method
         try:
-            return self._locator.query_detail()
+            d = self._locator.query_detail()
         except Exception as e:  # noqa: BLE001 - connection lost: retry with a new one later
             self._drop_locator(f"cursor query failed: {e}")
             return None
+        if d is None:
+            why = getattr(self._locator, "last_reason", "")
+            if why:                          # e.g. stale positions (wlroots software cursor): unreadable
+                self._pos_stats["error"] = "cursor position unreadable: " + str(why)
+        return d
 
     def _locator_outputs(self) -> int | None:
         """Number of wl_output globals the compositor advertises right now (one per enabled monitor),
@@ -837,6 +842,13 @@ class InputController:
 
     def _set_pos(self, p):
         self._pos = p
+        self._pos_t = self._clock()
+
+    def _learn_pos(self, p):
+        """Like _set_pos, without telling the motion hook: a position read back after a refused
+        landing is where the next glide starts from, but the on-screen hand stays where the AI's
+        pointer was last sent (a wrong reading must not drag the hand to a wrong place)."""
+        self._pos_v = p
         self._pos_t = self._clock()
 
     # ------------------------------------------------------------ backend --
@@ -1885,7 +1897,7 @@ class InputController:
         if det is None:
             raise _LandingMismatch("the pointer position could not be read back")
         self._active_out = det[0]
-        self._set_pos(det[1])
+        self._learn_pos(det[1])          # (a refused landing does not move the on-screen hand)
         raise _LandingMismatch(f"the pointer is on {det[0]} at "
                                f"({det[1][0] * cal.image[0]:.0f}, {det[1][1] * cal.image[1]:.0f}) px, "
                                f"aimed at {target} ({nx * cal.image[0]:.0f}, {ny * cal.image[1]:.0f}) px")
