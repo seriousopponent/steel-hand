@@ -1859,11 +1859,23 @@ class TestHyprlandNoAnim(unittest.TestCase):
         self.assertIn("no_anim = true", calls[0][2])
 
     def test_falls_back_to_keyword_syntaxes(self):
-        calls, run = self.fake(["unknown request", "error: invalid field", "ok"])
+        # hyprctl's replies on Hyprland 0.49.0 (VM, 2026-12-09)
+        calls, run = self.fake(["unknown request", "Invalid rule found: match:namespace ^(steel-hand-indicator)$",
+                                "ok"])
         env = {"HYPRLAND_INSTANCE_SIGNATURE": "x"}
         self.assertEqual(ind.hyprland_no_anim(env, run=run, which=lambda n: "hyprctl"), "noanim")
         self.assertEqual([c[1] for c in calls], ["eval", "keyword", "keyword"])
         self.assertTrue(all("steel-hand-indicator" in " ".join(c) for c in calls))
+        self.assertEqual(calls[2][3], "noanim, ^(steel-hand-indicator)$")
+
+    def test_match_namespace_syntax_053_plus(self):
+        # hyprctl's replies on Hyprland 0.54.1 (VM, 2026-12-09): the new syntax is taken, the old one never sent
+        calls, run = self.fake(["unknown request", "ok", "invalid field noanim: missing a value"])
+        env = {"HYPRLAND_INSTANCE_SIGNATURE": "x"}
+        self.assertEqual(ind.hyprland_no_anim(env, run=run, which=lambda n: "hyprctl"),
+                         "match:namespace ^(steel-hand-indicator)$")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][2:], ["layerrule", "match:namespace ^(steel-hand-indicator)$, no_anim on"])
 
     def test_no_hyprctl_or_failure_is_harmless(self):
         env = {"HYPRLAND_INSTANCE_SIGNATURE": "x"}

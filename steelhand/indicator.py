@@ -1698,7 +1698,9 @@ class KWinFocusGuard:
 # Hyprland animates every geometry change of a layer surface: the hand (moved by its margins at each glide
 # step) slid after the pointer, 175..300 px behind it mid-glide (Hyprland 0.57.2, default animations).  A
 # runtime layer rule for our namespace only switches that off (gone on a config reload; set again by the
-# next helper).  One syntax per Hyprland generation, the first one answered "ok" wins.
+# next helper).  One syntax per Hyprland generation, the first one answered "ok" wins.  Checked with hyprctl
+# on 0.57.2 (eval), 0.54.1 (match:namespace; "noanim" -> "invalid field noanim: missing a value") and
+# 0.49.0 (noanim; match:namespace -> "Invalid rule found"); eval -> "unknown request" before Lua config.
 HYPR_NO_ANIM = (
     ["eval", 'hl.layer_rule({ match = { namespace = "%s" }, no_anim = true })' % NAMESPACE],   # Lua config
     ["keyword", "layerrule", "match:namespace ^(%s)$, no_anim on" % NAMESPACE],                # 0.53+
