@@ -1488,6 +1488,7 @@ class _Buf:
             os.close(fd)
         self.surf = cairo.ImageSurface.create_for_data(self.mm, cairo.FORMAT_ARGB32, w, h, stride)
         self.busy = False
+        self.look = None            # what its pixels show (see WlOverlay._paint), None = unknown
         ov.h[self.id] = self._ev
 
     def _ev(self, op, body):
@@ -1525,6 +1526,7 @@ class _Surf:
         self.alpha_sent = None
         self.margin = None
         self.origin = (0, 0)
+        self.look = None            # (look key, pixels) of the last drawing with a look key
 
 
 class _Out:
@@ -1691,6 +1693,36 @@ class KWinFocusGuard:
         t = threading.Thread(target=job, daemon=True)
         t.start()
         return t
+
+
+# Hyprland animates every geometry change of a layer surface: the hand (moved by its margins at each glide
+# step) slid after the pointer, 175..300 px behind it mid-glide (Hyprland 0.57.2, default animations).  A
+# runtime layer rule for our namespace only switches that off (gone on a config reload; set again by the
+# next helper).  One syntax per Hyprland generation, the first one answered "ok" wins.
+HYPR_NO_ANIM = (
+    ["eval", 'hl.layer_rule({ match = { namespace = "%s" }, no_anim = true })' % NAMESPACE],   # Lua config
+    ["keyword", "layerrule", "match:namespace ^(%s)$, no_anim on" % NAMESPACE],                # 0.53+
+    ["keyword", "layerrule", "noanim, ^(%s)$" % NAMESPACE],                                    # older
+)
+
+
+def hyprland_no_anim(env=None, run=subprocess.run, which=None) -> str | None:
+    """On Hyprland, ask it not to animate our layer surfaces.  Returns the syntax that worked, None."""
+    env = os.environ if env is None else env
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return None
+    import shutil
+    exe = (which or shutil.which)("hyprctl")
+    if not exe:
+        return None
+    for args in HYPR_NO_ANIM:
+        try:
+            r = run([exe] + args, capture_output=True, text=True, timeout=2.0)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if r.returncode == 0 and (r.stdout or "").strip().lower().startswith("ok"):
+            return args[0] if args[0] == "eval" else args[2].split(",")[0]
+    return None
 
 
 class WlOverlay:
@@ -2092,18 +2124,31 @@ class WlOverlay:
         self.w.send(s.am, 1, struct.pack("<I", int(a * 0xFFFFFFFF)))
         s.alpha_sent = a
 
-    def _paint(self, s, draw, key, alpha):
+    def _paint(self, s, draw, key, alpha, look=None):
+        """Draw into a free buffer, attach, damage, commit.  ``look``: a key of the drawing alone; a
+        buffer of the same size whose pixels had that look is copied instead of drawn again (the
+        hand: every glide step attaches a buffer, the drawing changes only near an edge or on a press)."""
         import cairo
         bw, bh, k = self._buf_size(s)
         b = self._free_buf(s, bw, bh)
         if b is None:
             return False
-        ctx = cairo.Context(b.surf)
-        _clear(ctx)
-        ctx.scale(bw / float(s.cw), bh / float(s.ch))
-        draw(ctx)
-        del ctx
-        b.surf.flush()
+        if look is not None and b.look == look:
+            pass                                    # this buffer already holds exactly that
+        elif look is not None and s.look is not None and s.look[0] == look and len(s.look[1]) == len(b.mm):
+            b.surf.flush()
+            b.mm[:] = s.look[1]
+            b.surf.mark_dirty()
+        else:
+            ctx = cairo.Context(b.surf)
+            _clear(ctx)
+            ctx.scale(bw / float(s.cw), bh / float(s.ch))
+            draw(ctx)
+            del ctx
+            b.surf.flush()
+            if look is not None:
+                s.look = (look, bytes(b.mm))
+        b.look = look
         w = self.w
         if s.vp:
             w.send(s.vp, 2, struct.pack("<ii", s.cw, s.ch))
@@ -2166,7 +2211,7 @@ class WlOverlay:
             for role, s in list(o.surfs.items()):
                 if not s.configured:
                     continue
-                moved = False
+                moved, look = False, None
                 if role in SIDES:
                     key = ("strip", color, s.cw, s.ch, self._scale(s), r[2], r[3])
                     alpha = balpha
@@ -2180,10 +2225,13 @@ class WlOverlay:
                     alpha = fade
                     if hand_out is o:
                         sx, sy, tx, ty = hand_origin(hg[0] - r[0], hg[1] - r[1], r[2], r[3])
-                        # the drawing depends on the fingertip inside the surface and the press only:
-                        # a plain move is a margin change + commit, no repaint
+                        # every move attaches a freshly drawn buffer (52x52 px: cheap): Wayfire 0.11
+                        # repaints nothing for a margin-only commit, so the hand left ghosts at its old
+                        # places (one per swapchain buffer, flickering).  With no free buffer the move
+                        # is still committed, margin only (below).
                         tx, ty = round(tx * 2) / 2.0, round(ty * 2) / 2.0
-                        key = ("hand", tx, ty, hv[2], ctl.accent, s.cw, s.ch, self._scale(s))
+                        look = ("hand", tx, ty, hv[2], ctl.accent, s.cw, s.ch, self._scale(s))
+                        key = look + (sx, sy)
                         if s.margin != (sy, 0, 0, sx):
                             s.margin = (sy, 0, 0, sx)
                             self.w.send(s.lsid, 3, struct.pack("<iiii", *s.margin))
@@ -2208,7 +2256,8 @@ class WlOverlay:
                         key = ("ripple-empty",)
                         draw = _clear
                 if s.key != key:
-                    self._paint(s, draw, key, alpha)
+                    if not self._paint(s, draw, key, alpha, look) and moved:
+                        self.w.send(s.sid, 6)
                 else:
                     commit = moved
                     if s.am and (s.alpha_sent is None or abs(s.alpha_sent - alpha) > 1.0 / 128):
@@ -2286,6 +2335,7 @@ class WlOverlay:
 
     def run(self, ctl):
         self.ctl = ctl
+        threading.Thread(target=hyprland_no_anim, name="hypr-no-anim", daemon=True).start()
         self._layout_changed()
         ctl.update()
         fd = self.w.fileno()

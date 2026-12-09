@@ -1644,7 +1644,7 @@ class TestHandWayland(unittest.TestCase):
         self.ov.render(self.ctl.clock())
         return self.ov.w.sent[n:]
 
-    def test_shown_on_the_pointer_output_only_and_moved_without_repaint(self):
+    def test_shown_on_the_pointer_output_only_and_redrawn_on_every_move(self):
         ov, ctl, P = self.ov, self.ctl, self.st.pack
         ctl.handle({"t": "action", "kind": "move"})
         ctl.handle({"t": "hand", "x": 0.75, "y": 0.5})          # global (1500, 400): the right output
@@ -1662,19 +1662,50 @@ class TestHandWayland(unittest.TestCase):
         reg = self.st.unpack("<I", ov.w.sent[i][2])[0]
         self.assertFalse([1 for oid, op, _b in ov.w.sent if oid == reg and op == 1])
         self.assertFalse([1 for oid, op, _b in ov.w.sent if oid == hs.lsid and op == 4 and _b != P("<I", 0)])
-        # a plain move: new margin + commit, no new buffer
+        # a move: new margin + a freshly drawn buffer (attach, full damage) + commit -- Wayfire repaints
+        # nothing for a margin-only commit and left ghost hands behind
         n = len(ov.w.sent)
         ctl.handle({"t": "hand", "x": 0.80, "y": 0.55})
         mine = [(op, b) for oid, op, b in ov.w.sent[n:] if oid in (hs.sid, hs.lsid)]
         sx, sy, _tx, _ty = ind.hand_origin(600, 440, 1000, 800)
         self.assertIn((3, P("<iiii", sy, 0, 0, sx)), mine)
-        self.assertIn((6, b""), mine)
-        self.assertNotIn(1, [op for op, _b in mine if op == 1])
+        ops = [op for op, _b in mine]
+        self.assertIn(1, ops)                                   # attach
+        self.assertIn(9, ops)                                   # damage_buffer
+        self.assertEqual(ops[-1], 6)                            # commit
+        # both buffers still held by the compositor: the move is committed anyway (margin only)
+        self.assertTrue(all(b.busy for b in hs.bufs))
+        self.assertEqual(len(hs.bufs), 2)
+        n = len(ov.w.sent)
+        ctl.handle({"t": "hand", "x": 0.85, "y": 0.60})
+        mine = [(op, b) for oid, op, b in ov.w.sent[n:] if oid in (hs.sid, hs.lsid)]
+        sx, sy, _tx, _ty = ind.hand_origin(700, 480, 1000, 800)
+        self.assertIn((3, P("<iiii", sy, 0, 0, sx)), mine)
+        self.assertNotIn(1, [op for op, _b in mine])
+        self.assertEqual(mine[-1], (6, b""))
+        # the pixels were drawn once and are copied on later moves (same look, other place)
+        self.assertEqual(hs.look[0], hs.key[:-2])
+        self.assertEqual(len(hs.look[1]), len(hs.bufs[0].mm))
+        self.assertEqual(bytes(hs.bufs[1].mm), hs.look[1])
+        # a buffer comes back: the next render draws the hand at its new place
+        hs.bufs[0].busy = False
+        drawn = []
+        real = ind.draw_hand_surface
+        self.addCleanup(setattr, ind, "draw_hand_surface", real)
+        ind.draw_hand_surface = lambda *a, **k: (drawn.append(1), real(*a, **k))
+        n = len(ov.w.sent)
+        ov.render(ctl.clock())
+        self.assertIn(1, [op for oid, op, _b in ov.w.sent[n:] if oid == hs.sid])
+        self.assertEqual(hs.key[-2:], (sx, sy))
+        self.assertEqual(drawn, [])                    # copied (or already there), not drawn again
+        self.assertEqual(bytes(hs.bufs[0].mm), hs.look[1])
         # nothing changed: nothing sent for it
         n = len(ov.w.sent)
         ov.render(ctl.clock())
         self.assertFalse([1 for oid, op, b in ov.w.sent[n:] if oid in (hs.sid, hs.lsid)])
-        # to the other output: shown there, the old one emptied
+        # to the other output: shown there, the old one emptied (once the compositor gave a buffer back)
+        for b in hs.bufs:
+            b.busy = False
         ctl.handle({"t": "hand", "x": 0.1, "y": 0.1})
         self.configure_all()
         ov.render(ctl.clock())
@@ -1801,3 +1832,45 @@ class TestHandPipe(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestHyprlandNoAnim(unittest.TestCase):
+    def fake(self, answers):
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            out = answers.pop(0) if answers else "unknown request"
+            return mock.Mock(returncode=0, stdout=out)
+        return calls, run
+
+    def test_not_hyprland_nothing_run(self):
+        calls, run = self.fake([])
+        self.assertIsNone(ind.hyprland_no_anim({}, run=run, which=lambda n: "/usr/bin/hyprctl"))
+        self.assertEqual(calls, [])
+
+    def test_lua_config_first(self):
+        calls, run = self.fake(["ok"])
+        env = {"HYPRLAND_INSTANCE_SIGNATURE": "x"}
+        self.assertEqual(ind.hyprland_no_anim(env, run=run, which=lambda n: "/usr/bin/hyprctl"), "eval")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:2], ["/usr/bin/hyprctl", "eval"])
+        self.assertIn('namespace = "steel-hand-indicator"', calls[0][2])
+        self.assertIn("no_anim = true", calls[0][2])
+
+    def test_falls_back_to_keyword_syntaxes(self):
+        calls, run = self.fake(["unknown request", "error: invalid field", "ok"])
+        env = {"HYPRLAND_INSTANCE_SIGNATURE": "x"}
+        self.assertEqual(ind.hyprland_no_anim(env, run=run, which=lambda n: "hyprctl"), "noanim")
+        self.assertEqual([c[1] for c in calls], ["eval", "keyword", "keyword"])
+        self.assertTrue(all("steel-hand-indicator" in " ".join(c) for c in calls))
+
+    def test_no_hyprctl_or_failure_is_harmless(self):
+        env = {"HYPRLAND_INSTANCE_SIGNATURE": "x"}
+        self.assertIsNone(ind.hyprland_no_anim(env, run=mock.Mock(), which=lambda n: None))
+
+        def boom(*a, **k):
+            raise ind.subprocess.TimeoutExpired("hyprctl", 2)
+        self.assertIsNone(ind.hyprland_no_anim(env, run=boom, which=lambda n: "hyprctl"))
+        calls, run = self.fake(["nope", "nope", "nope"])
+        self.assertIsNone(ind.hyprland_no_anim(env, run=run, which=lambda n: "hyprctl"))
